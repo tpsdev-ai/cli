@@ -5,7 +5,12 @@ export const SUPPORTED_INSTALL_PATH = "scripts/npm-ci-tracked-lock.sh";
 
 // Drop everything up to the last `@` of every URL authority in an argument
 // (whitespace and control bytes included), then blank the whole value of
-// `--otp`/`--password` in both spellings and everything after `_authToken`.
+// `--otp`/`--password` in both spellings. An npm credential key (`_authToken`,
+// `_auth` or `_password`, with or without a scope prefix such as
+// `//registry.npmjs.org/:`) is matched only at the end of the argument or
+// immediately before `=`: with `=` everything after it becomes `[REDACTED]`;
+// when the key ends the argument, the argument keeps its text up to and
+// including the key and the next argument becomes `[REDACTED]`.
 export function redactArgs(argv) {
   const redacted = [];
   for (let i = 0; i < argv.length; i += 1) {
@@ -29,11 +34,19 @@ export function redactArgs(argv) {
         return at === -1 ? match : scheme + match.slice(at + 1);
       },
     );
-    const tokenAt = cleaned.indexOf("_authToken");
-    if (tokenAt !== -1) {
-      const tokenEnd = tokenAt + "_authToken".length;
-      const kept = cleaned[tokenEnd] === "=" ? tokenEnd + 1 : tokenEnd;
-      cleaned = `${cleaned.slice(0, kept)}[REDACTED]`;
+    const key = /(_authToken|_auth|_password)(=|$)/.exec(cleaned);
+    if (key) {
+      const keyEnd = key.index + key[1].length;
+      if (key[2] === "=") {
+        cleaned = `${cleaned.slice(0, keyEnd + 1)}[REDACTED]`;
+      } else {
+        redacted.push(cleaned);
+        if (i + 1 < argv.length) {
+          redacted.push("[REDACTED]");
+          i += 1;
+        }
+        continue;
+      }
     }
     redacted.push(cleaned);
   }

@@ -458,6 +458,46 @@ describe("refusal text", () => {
     expect(text).toContain("_authToken=[REDACTED]");
   });
 
+  for (const key of ["_authToken", "_auth", "_password"]) {
+    test(`blank ${key} in equals and separate-value forms`, () => {
+      for (const prefix of ["--", "--//registry.npmjs.org/:"]) {
+        const eqSecret = `eq-${key.slice(1)}-secret`;
+        const eqText = refusal(["ci", `${prefix}${key}=${eqSecret}`]);
+        expect(eqText).not.toContain(eqSecret);
+        expect(eqText).toContain(`${key}=[REDACTED]`);
+
+        const sepSecret = `sep-${key.slice(1)}-secret`;
+        const sepText = refusal(["ci", `${prefix}${key}`, sepSecret]);
+        expect(sepText).not.toContain(sepSecret);
+        expect(sepText).toContain(`${prefix}${key} [REDACTED]`);
+      }
+    });
+  }
+
+  test("a credential key as the last argument consumes nothing", () => {
+    const text = refusal(["ci", "--//registry.npmjs.org/:_authToken"]);
+    expect(text).toContain("command: npm ci --//registry.npmjs.org/:_authToken");
+    expect(text).not.toContain("[REDACTED]");
+  });
+
+  test("key text in a non-key position keeps its neighbour", () => {
+    expect(
+      redactArgs([
+        "install",
+        "pkg/_authToken-notes",
+        "kept-a",
+        "pkg/_auth-token.txt",
+        "kept-b",
+      ]),
+    ).toEqual([
+      "install",
+      "pkg/_authToken-notes",
+      "kept-a",
+      "pkg/_auth-token.txt",
+      "kept-b",
+    ]);
+  });
+
   test("collapse scheme://userinfo@host to scheme://host", () => {
     const text = refusal(["view", "https://user-a:pw-a@registry.example/x"]);
     expect(text).not.toContain("user-a");
