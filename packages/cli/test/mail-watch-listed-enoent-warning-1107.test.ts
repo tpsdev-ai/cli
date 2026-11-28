@@ -1,5 +1,5 @@
 /**
- * Audit verification (cli#1100 finding 1): the changelog promises an
+ * Audit verification (cli#1100 finding 1, tracked in #1107): the changelog promises an
  * unstatable new/ entry is named again ONLY after it is absent from, or stats
  * successfully on, a successful listing and then fails again. A name that stays
  * listed but whose stat returns ENOENT (a dangling symlink) is neither absent
@@ -37,7 +37,7 @@ function replaceWithSymlink(fresh: string, name: string, target: string, tag: st
   renameSync(tmp, join(fresh, name));
 }
 
-describe("verify f3: a listed ENOENT entry and the unstatable warning reset", () => {
+describe("#1107: a listed ENOENT entry and the unstatable warning reset", () => {
   let tempRoot = "";
   let stub: StubFlair;
   let savedEnv: Record<string, string | undefined>;
@@ -100,7 +100,6 @@ describe("verify f3: a listed ENOENT entry and the unstatable warning reset", ()
       const loopAgainAt = polls;
       await waitFor(() => polls - loopAgainAt >= 6, 5000);
 
-      console.log(`[verify-f3] ELOOP warnings for blocked.json: ${named().length}; polls=${polls}; all lines: ${lines.length}`);
       // The name was never absent from a listing and never statted successfully,
       // so by the changelog's reset condition it is still one continuous failure.
       expect(named()).toHaveLength(1);
@@ -132,7 +131,6 @@ describe("verify f3: a listed ENOENT entry and the unstatable warning reset", ()
       await waitFor(() => polls - absentAt >= 4, 5000);
       replaceWithSymlink(fresh, "blocked.json", "blocked.json", "loop");
       await waitFor(() => named().length === 2, 5000, () => `log: ${lines.join(" | ")}`);
-      console.log(`[verify-f3] control absent-reset warnings: ${named().length}`);
       expect(named()).toHaveLength(2);
     } finally {
       watcher?.stop();
