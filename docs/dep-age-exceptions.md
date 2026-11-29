@@ -32,10 +32,18 @@ Refusals name the workflow, job, step and physical line.
 
 A step whose effective shell (its own `shell:`, else its job's
 `defaults.run.shell`, else the workflow's) is not `bash` is refused unless its
-run block is a pinned entry. When none of those is written, the shell counts as
-`bash` only when the job has no `container:` and every value its `runs-on` can
-take is a GitHub-hosted `ubuntu-*` or `macos-*` label; otherwise the step is
-refused until `shell: bash` is set or its run block is pinned. In unapproved
+run block is a pinned entry. When none of those is written, the guard makes a
+bash-or-unknown lint classification: the shell counts as `bash` only when the
+job has no `container:` and every `runs-on` value is in a literal set of
+GitHub-hosted Linux and macOS labels (read from GitHub's "GitHub-hosted
+runners" reference on 2026-11-29). A `runs-on` value is read only from a literal
+label, `${{ matrix.K }}` fed by a literal matrix list or literal `include:`
+entries, or an `include:` that is exactly `fromJSON('<literal>')` or
+`<condition> && fromJSON('<literal>') || fromJSON('<literal>')` (condition with
+no `fromJSON` or `||`, and no access after either call); any other shape is
+unknown, and an unpinned step is refused until `shell: bash` is set or its run
+block is pinned. A job with no `runs-on` counts as `bash`, because GitHub
+refuses such a job. In unapproved
 run blocks and the shell files they follow, the guard refuses further
 command-word shapes. The shapes it refuses are
 the `#941` cases in `test/check-dep-ages.test.ts`; this page does not restate
