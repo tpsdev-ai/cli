@@ -1,0 +1,1 @@
+- **mail watch does not name a `new/` entry a second time when, between two stat failures, it stays listed but its stat returns ENOENT.** An ENOENT stat is still skipped silently and does not end the failure: the warning resets only when the name is absent from a successful listing or stats successfully, as documented. ([#1107](https://github.com/tpsdev-ai/cli/issues/1107))
