@@ -13,104 +13,76 @@ type WorkflowJob = {
 };
 
 /**
- * GitHub-hosted Linux and macOS runner labels whose unspecified-shell default
- * is `bash -e {0}`.  Read from GitHub's "GitHub-hosted runners" reference on
- * 2026-11-29.  Windows labels are absent: their default shell is PowerShell.
+ * GitHub-hosted Linux and macOS runner labels whose unspecified shell is bash.
+ * Read from GitHub's "GitHub-hosted runners" reference on 2026-11-29; Windows
+ * labels are absent because their default shell is PowerShell.
  */
 const BASH_DEFAULT_LABELS = new Set([
-  "ubuntu-slim",
-  "ubuntu-latest",
-  "ubuntu-24.04",
-  "ubuntu-22.04",
-  "ubuntu-26.04",
-  "ubuntu-24.04-arm",
-  "ubuntu-22.04-arm",
-  "ubuntu-26.04-arm",
-  "macos-15-intel",
-  "macos-26-intel",
-  "macos-latest",
-  "macos-15",
-  "macos-26",
-  "xcode-27",
+  "ubuntu-slim", "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-26.04",
+  "ubuntu-24.04-arm", "ubuntu-22.04-arm", "ubuntu-26.04-arm",
+  "macos-15-intel", "macos-26-intel", "macos-latest", "macos-15", "macos-26", "xcode-27",
 ]);
 
-/** A literal JSON array, or null when the text is not one. */
-function literalArray(text: string): unknown[] | null {
-  try {
-    const parsed = JSON.parse(text);
-    return Array.isArray(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
- * The literal arrays in an `include:` expression, or null for any other shape.
- * Accepted: `fromJSON('<literal>')` and
+ * The literal entry objects of an `include:` line, or null for any other shape.
+ * A string must be `fromJSON('<literal>')` or
  * `<condition> && fromJSON('<literal>') || fromJSON('<literal>')`, where the
  * condition has no `fromJSON` or `||` and nothing follows either call.
  */
-function includeLiterals(expression: string): unknown[][] | null {
-  const inner = expression.trim().match(/^\$\{\{(.*)\}\}$/)?.[1]?.trim();
-  if (inner === undefined) return null;
-  const single = inner.match(/^fromJSON\('([^']*)'\)$/);
-  if (single !== null) {
-    const parsed = literalArray(single[1]);
-    return parsed === null ? null : [parsed];
+function includeEntries(include: unknown): Record<string, unknown>[] | null {
+  let parts: unknown[];
+  if (typeof include === "string") {
+    const match = include.trim().match(/^\$\{\{\s*(?:(.*?)\s*&&\s*)?fromJSON\('([^']*)'\)(?:\s*\|\|\s*fromJSON\('([^']*)'\))?\s*\}\}$/);
+    const condition = match?.[1] ?? "";
+    if (match === null || condition.includes("fromJSON") || condition.includes("||") ||
+        (match[1] === undefined) !== (match[3] === undefined)) return null;
+    try {
+      parts = [JSON.parse(match[2]), ...(match[3] === undefined ? [] : [JSON.parse(match[3])])];
+    } catch {
+      return null;
+    }
+  } else if (Array.isArray(include)) {
+    parts = [include];
+  } else {
+    return null;
   }
-  const branches = inner.match(/^(.*?)\s*&&\s*fromJSON\('([^']*)'\)\s*\|\|\s*fromJSON\('([^']*)'\)$/);
-  if (branches === null) return null;
-  if (branches[1].includes("fromJSON") || branches[1].includes("||")) return null;
-  const left = literalArray(branches[2]);
-  const right = literalArray(branches[3]);
-  return left === null || right === null ? null : [left, right];
+  const entries: Record<string, unknown>[] = [];
+  for (const part of parts) {
+    if (!Array.isArray(part)) return null;
+    for (const entry of part) {
+      if (entry === null || typeof entry !== "object") return null;
+      entries.push(entry as Record<string, unknown>);
+    }
+  }
+  return entries;
 }
 
-/**
- * Every value `runs-on` can take, or null when it cannot be read statically.
- * A `${{ matrix.K }}` reads K from a literal matrix list and/or from literal
- * entries of `include`; any other `runs-on` shape is unknown.
- */
+/** Every value `runs-on` can take, or null when it cannot be read statically. */
 function runnerLabels(job: WorkflowJob): string[] | null {
   const runsOn = job["runs-on"];
   if (typeof runsOn !== "string") return null;
   const key = runsOn.match(/^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/)?.[1];
   if (key === undefined) return runsOn.includes("${{") ? null : [runsOn];
   const matrix = job.strategy?.matrix;
-  if (matrix === undefined || typeof matrix !== "object" || matrix === null || Array.isArray(matrix)) return null;
+  if (typeof matrix !== "object" || matrix === null || Array.isArray(matrix)) return null;
   const labels: string[] = [];
   const direct = matrix[key];
   if (direct !== undefined) {
     if (!Array.isArray(direct) || !direct.every((value) => typeof value === "string")) return null;
     labels.push(...direct);
   }
-  const include = matrix.include;
-  if (typeof include === "string") {
-    const literals = includeLiterals(include);
-    if (literals === null) return null;
-    for (const literal of literals) {
-      for (const entry of literal) {
-        if (entry === null || typeof entry !== "object") return null;
-        const value = (entry as Record<string, unknown>)[key];
-        if (value === undefined) continue;
-        if (typeof value !== "string") return null;
-        labels.push(value);
-      }
-    }
-  } else if (include !== undefined) {
-    if (!Array.isArray(include)) return null;
-    for (const entry of include) {
-      if (entry === null || typeof entry !== "object") return null;
-      const value = (entry as Record<string, unknown>)[key];
-      if (value === undefined) continue;
-      if (typeof value !== "string") return null;
-      labels.push(value);
-    }
+  const entries = matrix.include === undefined ? [] : includeEntries(matrix.include);
+  if (entries === null) return null;
+  for (const entry of entries) {
+    const value = entry[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string") return null;
+    labels.push(value);
   }
   return labels.length === 0 ? null : labels;
 }
 
-/** The step's lint classification: bash when every runner label is in the set and no container is set; otherwise unknown. */
+/** The step's bash-or-unknown lint classification: bash when every runner label is in the set and no container is set. */
 function runnerDefaultShell(job: WorkflowJob): string | undefined {
   if (job.container !== undefined) return undefined;
   // GitHub refuses a job with no runs-on, so its steps never run; classify it bash.
