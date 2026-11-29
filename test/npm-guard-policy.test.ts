@@ -437,20 +437,28 @@ describe("refusal text", () => {
     expect(text).toContain("scripts/npm-ci-tracked-lock.sh");
   });
 
-  test("blank --otp and --password values in both spellings", () => {
-    const secrets = ["otp-a", "otp-b", "pw-a", "pw-b"];
-    const text = refusal([
-      "--otp=otp-a",
-      "--otp",
-      "otp-b",
-      "--password=pw-a",
-      "--password",
-      "pw-b",
-    ]);
-    for (const secret of secrets) expect(text).not.toContain(secret);
-    expect(text).toContain("--otp=[REDACTED]");
-    expect(text).toContain("--password=[REDACTED]");
-  });
+  for (const [index, flag] of [
+    "--otp",
+    "--password",
+    "--ot",
+    "--passwo",
+    "--passwor",
+    "--_aut",
+    "-otp",
+    "-password",
+  ].entries()) {
+    test(`blank ${flag} values in both spellings`, () => {
+      const eqSecret = `eq-${index}-secret`;
+      const eqText = refusal(["ci", `${flag}=${eqSecret}`]);
+      expect(eqText).not.toContain(eqSecret);
+      expect(eqText).toContain(`${flag}=[REDACTED]`);
+
+      const sepSecret = `sep-${index}-secret`;
+      const sepText = refusal(["ci", flag, sepSecret]);
+      expect(sepText).not.toContain(sepSecret);
+      expect(sepText).toContain(`${flag} [REDACTED]`);
+    });
+  }
 
   test("blank any _authToken value", () => {
     const text = refusal(["ci", "--//registry.npmjs.org/:_authToken=token-a"]);
@@ -496,6 +504,12 @@ describe("refusal text", () => {
       "pkg/_auth-token.txt",
       "kept-b",
     ]);
+  });
+
+  test("an argument merely ending in a key consumes its neighbour", () => {
+    const text = refusal(["ci", "my_password", "neighbour"]);
+    expect(text).toContain("command: npm ci my_password [REDACTED]");
+    expect(text).not.toContain("neighbour");
   });
 
   test("collapse scheme://userinfo@host to scheme://host", () => {
@@ -731,6 +745,16 @@ process.exit(Number(process.env.FAKE_NPM_EXIT || "0"));
       (secret) => [`--password=${secret}`],
       (secret) => ["--otp", secret],
       (secret) => ["--password", secret],
+      (secret) => [`--ot=${secret}`],
+      (secret) => ["--ot", secret],
+      (secret) => [`--passwo=${secret}`],
+      (secret) => ["--passwor", secret],
+      (secret) => [`--_aut=${secret}`],
+      (secret) => ["--_aut", secret],
+      (secret) => [`-otp=${secret}`],
+      (secret) => ["-otp", secret],
+      (secret) => [`-password=${secret}`],
+      (secret) => ["-password", secret],
       (secret) => [`--//registry.npmjs.org/:_authToken=${secret}`],
     ];
     for (const [formIndex, form] of forms.entries()) {
