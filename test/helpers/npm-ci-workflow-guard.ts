@@ -7,7 +7,94 @@ type WorkflowJob = {
   steps: WorkflowStep[];
   defaults?: { run?: { "working-directory"?: string; shell?: string } };
   env?: Record<string, unknown>;
+  "runs-on"?: unknown;
+  container?: unknown;
+  strategy?: { matrix?: Record<string, unknown> | string };
 };
+
+/**
+ * GitHub-hosted Linux and macOS runner labels whose unspecified shell is bash.
+ * Read from GitHub's "GitHub-hosted runners" reference on 2026-11-29; Windows
+ * labels are absent because their default shell is PowerShell.
+ */
+const BASH_DEFAULT_LABELS = new Set([
+  "ubuntu-slim", "ubuntu-latest", "ubuntu-24.04", "ubuntu-22.04", "ubuntu-26.04",
+  "ubuntu-24.04-arm", "ubuntu-22.04-arm", "ubuntu-26.04-arm",
+  "macos-15-intel", "macos-26-intel", "macos-latest", "macos-15", "macos-26", "xcode-27",
+]);
+
+/**
+ * The literal entry objects of an `include:` line, or null for any other shape.
+ * A string must be `fromJSON('<literal>')` or
+ * `<condition> && fromJSON('<literal>') || fromJSON('<literal>')`, where the
+ * condition has no `fromJSON` or `||` and nothing follows either call.
+ */
+function includeEntries(include: unknown): Record<string, unknown>[] | null {
+  let parts: unknown[];
+  if (typeof include === "string") {
+    const match = include.trim().match(/^\$\{\{\s*(?:(.*?)\s*&&\s*)?fromJSON\('([^']*)'\)(?:\s*\|\|\s*fromJSON\('([^']*)'\))?\s*\}\}$/);
+    const condition = match?.[1] ?? "";
+    if (match === null || condition.includes("fromJSON") || condition.includes("||") ||
+        (match[1] === undefined) !== (match[3] === undefined)) return null;
+    try {
+      parts = [JSON.parse(match[2]), ...(match[3] === undefined ? [] : [JSON.parse(match[3])])];
+    } catch {
+      return null;
+    }
+  } else if (Array.isArray(include)) {
+    parts = [include];
+  } else {
+    return null;
+  }
+  const entries: Record<string, unknown>[] = [];
+  for (const part of parts) {
+    if (!Array.isArray(part)) return null;
+    for (const entry of part) {
+      if (entry === null || typeof entry !== "object") return null;
+      entries.push(entry as Record<string, unknown>);
+    }
+  }
+  return entries;
+}
+
+/** Every value `runs-on` can take, or null when it cannot be read statically. */
+function runnerLabels(job: WorkflowJob): string[] | null {
+  const runsOn = job["runs-on"];
+  if (typeof runsOn !== "string") return null;
+  const key = runsOn.match(/^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/)?.[1];
+  if (key === undefined) return runsOn.includes("${{") ? null : [runsOn];
+  const matrix = job.strategy?.matrix;
+  if (typeof matrix !== "object" || matrix === null || Array.isArray(matrix)) return null;
+  // GitHub matches matrix keys case-insensitively; a key equal to `key` only when case is ignored is unknown.
+  const caseOnly = (object: Record<string, unknown>) =>
+    Object.keys(object).some((name) => name !== key && name.toLowerCase() === key.toLowerCase());
+  if (caseOnly(matrix)) return null;
+  const labels: string[] = [];
+  const direct = matrix[key];
+  if (direct !== undefined) {
+    if (!Array.isArray(direct) || !direct.every((value) => typeof value === "string")) return null;
+    labels.push(...direct);
+  }
+  const entries = matrix.include === undefined ? [] : includeEntries(matrix.include);
+  if (entries === null) return null;
+  for (const entry of entries) {
+    if (caseOnly(entry)) return null;
+    const value = entry[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string") return null;
+    labels.push(value);
+  }
+  return labels.length === 0 ? null : labels;
+}
+
+/** The step's bash-or-unknown lint classification: bash when every runner label is in the set and no container is set. */
+function runnerDefaultShell(job: WorkflowJob): string | undefined {
+  if (job.container !== undefined) return undefined;
+  // GitHub refuses a job with no runs-on, so its steps never run; classify it bash.
+  if (job["runs-on"] === undefined) return "bash";
+  const labels = runnerLabels(job);
+  return labels !== null && labels.every((label) => BASH_DEFAULT_LABELS.has(label)) ? "bash" : undefined;
+}
 
 type SourceLines = WeakMap<object, Map<string, number>>;
 
@@ -545,11 +632,12 @@ export function assertNpmCiLockfilesRead(source: string, tracked: Set<string>, w
       const run = step.run;
       if (run === undefined) continue;
       const label = `${workflowName === undefined ? "" : `workflow ${workflowName} `}job ${jobName} step ${index + 1}${step.name ? ` (${step.name})` : ""}`;
-      const shell = step.shell ?? defaultShell;
-      if (shell !== undefined && shell !== "bash" &&
+      const shell = step.shell ?? defaultShell ?? runnerDefaultShell(job);
+      if (shell !== "bash" &&
           !EXACT_BLOCK_ALLOWLIST.some((entry) => entry.text === run.replace(/\n+$/, ""))) {
         const shellSource = step.shell != null ? step : defaultShellSource;
         const line = (shellSource === undefined ? undefined : locations.get(shellSource)?.get("shell")) ?? locations.get(step)?.get("run");
+        if (shell === undefined) throw new Error(`${label}: cannot establish the npm ci directory: the job's runner or container does not establish bash as the step's default shell; set shell: bash (physical line ${line})`);
         throw new Error(`${label}: cannot establish the npm ci directory: the step's effective shell is ${shell}, not the default bash (physical line ${line})`);
       }
       const dirs = npmCiLockDirs(run, step["working-directory"] ?? defaultWorkdir, label);
