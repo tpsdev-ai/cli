@@ -444,6 +444,8 @@ describe("refusal text", () => {
     "--passwo",
     "--passwor",
     "--_aut",
+    "--_authT",
+    "--_pass",
     "-otp",
     "-password",
   ].entries()) {
@@ -481,6 +483,14 @@ describe("refusal text", () => {
       }
     });
   }
+
+  test("a credential flag as the last argument consumes nothing", () => {
+    for (const flag of ["--otp", "--ot", "-password", "--_authT"]) {
+      const text = refusal(["ci", flag]);
+      expect(text).toContain(`command: npm ci ${flag}`);
+      expect(text).not.toContain("[REDACTED]");
+    }
+  });
 
   test("a credential key as the last argument consumes nothing", () => {
     const text = refusal(["ci", "--//registry.npmjs.org/:_authToken"]);
@@ -739,7 +749,7 @@ process.exit(Number(process.env.FAKE_NPM_EXIT || "0"));
   });
 
   test("a redacted secret leaves no fragment on stdout or stderr", () => {
-    // 15 spellings x 4 separators = 60 shim spawns: the 5 s default is too short in the slim Docker lane.
+    // 17 spellings x 4 separators = 68 shim spawns: the 5 s default is too short in the slim Docker lane.
     const separators = ["\n", " ", "\t", "\u009b"];
     const forms = [
       (secret) => [`--otp=${secret}`],
@@ -756,6 +766,8 @@ process.exit(Number(process.env.FAKE_NPM_EXIT || "0"));
       (secret) => ["-otp", secret],
       (secret) => [`-password=${secret}`],
       (secret) => ["-password", secret],
+      (secret) => [`--_authT=${secret}`],
+      (secret) => ["--_pass", secret],
       (secret) => [`--//registry.npmjs.org/:_authToken=${secret}`],
     ];
     for (const [formIndex, form] of forms.entries()) {
