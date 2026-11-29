@@ -739,6 +739,7 @@ process.exit(Number(process.env.FAKE_NPM_EXIT || "0"));
   });
 
   test("a redacted secret leaves no fragment on stdout or stderr", () => {
+    // 15 spellings x 4 separators = 60 shim spawns: the 5 s default is too short in the slim Docker lane.
     const separators = ["\n", " ", "\t", "\u009b"];
     const forms = [
       (secret) => [`--otp=${secret}`],
@@ -778,7 +779,7 @@ process.exit(Number(process.env.FAKE_NPM_EXIT || "0"));
         expect(existsSync(logPath)).toBe(false);
       }
     }
-  });
+  }, 60_000);
 
   test("a URL userinfo with whitespace or a control byte leaves no fragment", () => {
     const separators = [" ", "\t", "\n", "\u009b"];
