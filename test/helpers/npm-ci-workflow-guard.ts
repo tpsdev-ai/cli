@@ -65,6 +65,10 @@ function runnerLabels(job: WorkflowJob): string[] | null {
   if (key === undefined) return runsOn.includes("${{") ? null : [runsOn];
   const matrix = job.strategy?.matrix;
   if (typeof matrix !== "object" || matrix === null || Array.isArray(matrix)) return null;
+  // GitHub matches matrix keys case-insensitively; a key equal to `key` only when case is ignored is unknown.
+  const caseOnly = (object: Record<string, unknown>) =>
+    Object.keys(object).some((name) => name !== key && name.toLowerCase() === key.toLowerCase());
+  if (caseOnly(matrix)) return null;
   const labels: string[] = [];
   const direct = matrix[key];
   if (direct !== undefined) {
@@ -74,6 +78,7 @@ function runnerLabels(job: WorkflowJob): string[] | null {
   const entries = matrix.include === undefined ? [] : includeEntries(matrix.include);
   if (entries === null) return null;
   for (const entry of entries) {
+    if (caseOnly(entry)) return null;
     const value = entry[key];
     if (value === undefined) continue;
     if (typeof value !== "string") return null;

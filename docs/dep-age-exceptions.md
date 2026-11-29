@@ -40,10 +40,11 @@ runners" reference on 2026-11-29). A `runs-on` value is read only from a literal
 label, `${{ matrix.K }}` fed by a literal matrix list or literal `include:`
 entries, or an `include:` that is exactly `fromJSON('<literal>')` or
 `<condition> && fromJSON('<literal>') || fromJSON('<literal>')` (condition with
-no `fromJSON` or `||`, and no access after either call); any other shape is
-unknown, and an unpinned step is refused until `shell: bash` is set or its run
-block is pinned. A job with no `runs-on` counts as `bash`, because GitHub
-refuses such a job. In unapproved
+no `fromJSON` or `||`, and no access after either call). A matrix or `include:`
+key that equals `K` only when case is ignored makes the value unknown, as does
+any other shape, and an unpinned step is refused until `shell: bash` is set or
+its run block is pinned. A job with no `runs-on` and no `container:` counts as
+`bash`, because GitHub refuses such a job. In unapproved
 run blocks and the shell files they follow, the guard refuses further
 command-word shapes. The shapes it refuses are
 the `#941` cases in `test/check-dep-ages.test.ts`; this page does not restate

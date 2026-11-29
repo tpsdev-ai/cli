@@ -1,6 +1,6 @@
-// cli#975: with no `shell:` written, the npm ci workflow guard works out the
-// runner's default shell from the job's `runs-on` and `container`, and refuses
-// an unpinned step unless that default is bash.
+// cli#975: with no `shell:` written, the npm ci workflow guard makes a
+// bash-or-unknown lint classification from the job's `runs-on` and `container`,
+// and refuses an unpinned step unless it classifies the shell as bash.
 import { describe, expect, it } from "bun:test";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -129,6 +129,38 @@ describe("cli#975: the runner shell lint reads only literal runs-on shapes", () 
     });
     expect(() => read(src)).not.toThrow();
     expect(() => tree(src)).not.toThrow();
+  });
+
+  it("refuses Windows in either branch of the two-literal include shape", () => {
+    const ubuntu = "fromJSON('[{\"os\":\"ubuntu-latest\"}]')";
+    const windows = "fromJSON('[{\"os\":\"windows-latest\"}]')";
+    refused(matrixRunsOn("os", { include: expr(`github.event_name == 'pull_request' && ${windows} || ${ubuntu}`) }));
+    refused(matrixRunsOn("os", { include: expr(`github.event_name == 'pull_request' && ${ubuntu} || ${windows}`) }));
+  });
+
+  it("refuses an opaque || condition before the two literal branches", () => {
+    refused(matrixRunsOn("os", {
+      include: expr("github.event.client_payload.runners || github.event_name == 'pull_request' && fromJSON('[{\"os\":\"ubuntu-latest\"}]') || fromJSON('[{\"os\":\"ubuntu-latest\"}]')"),
+    }));
+  });
+
+  it("refuses a fromJSON call inside the condition", () => {
+    refused(matrixRunsOn("os", {
+      include: expr("contains(fromJSON('[\"push\"]'), github.event_name) && fromJSON('[{\"os\":\"ubuntu-latest\"}]') || fromJSON('[{\"os\":\"ubuntu-latest\"}]')"),
+    }));
+  });
+
+  it("accepts a standalone fromJSON include with Ubuntu only", () => {
+    const src = matrixRunsOn("os", { include: expr("fromJSON('[{\"os\":\"ubuntu-latest\"}]')") });
+    expect(() => read(src)).not.toThrow();
+    expect(() => tree(src)).not.toThrow();
+  });
+
+  it("refuses a matrix or include key that matches the runs-on key only when case is ignored", () => {
+    const job = (matrix: string) =>
+      `jobs:\n  build:\n    strategy:\n      matrix:\n${matrix}    runs-on: \${{ matrix.os }}\n    steps:\n      - name: install step\n        run: |\n          echo ok\n`;
+    refused(job("        include:\n          - os: ubuntu-latest\n          - OS: windows-latest\n"));
+    refused(job("        os: [ubuntu-latest]\n        OS: [windows-latest]\n"));
   });
 
   it("accepts a pinned block on a Windows runner", () => {
