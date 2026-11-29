@@ -7,7 +7,60 @@ type WorkflowJob = {
   steps: WorkflowStep[];
   defaults?: { run?: { "working-directory"?: string; shell?: string } };
   env?: Record<string, unknown>;
+  "runs-on"?: unknown;
+  container?: unknown;
+  strategy?: { matrix?: Record<string, unknown> | string };
 };
+
+/** GitHub-hosted labels whose unspecified-shell default is `bash -e {0}`. */
+const BASH_DEFAULT_RUNNER = /^(?:ubuntu|macos)-[a-z0-9.]+(?:-arm)?$/;
+
+/**
+ * Every value `runs-on` can take, or null when it cannot be read statically.
+ * A `${{ matrix.K }}` reads K from a literal matrix list and from `include`,
+ * which may be a literal list or an expression whose only values are
+ * `fromJSON('<literal>')` arguments.
+ */
+function runnerLabels(job: WorkflowJob): string[] | null {
+  const runsOn = job["runs-on"];
+  // GitHub refuses a job with steps and no runs-on, so its steps never run.
+  if (runsOn === undefined) return ["ubuntu-latest"];
+  if (typeof runsOn !== "string") return null;
+  const key = runsOn.match(/^\$\{\{\s*matrix\.([A-Za-z0-9_-]+)\s*\}\}$/)?.[1];
+  if (key === undefined) return runsOn.includes("${{") ? null : [runsOn];
+  const matrix = job.strategy?.matrix;
+  if (matrix === undefined || typeof matrix !== "object" || matrix === null) return null;
+  const labels: string[] = [];
+  const direct = matrix[key];
+  if (direct !== undefined) {
+    if (!Array.isArray(direct) || !direct.every((value) => typeof value === "string")) return null;
+    labels.push(...direct);
+  }
+  let include = matrix.include;
+  if (typeof include === "string") {
+    const literals = [...include.matchAll(/fromJSON\('([^']*)'\)/g)];
+    const rest = include.replace(/fromJSON\('[^']*'\)/g, "").replace(/'[^']*'/g, "''");
+    if (literals.length === 0 || /[A-Za-z_]\s*\(/.test(rest)) return null;
+    try { include = literals.flatMap((match) => JSON.parse(match[1])); } catch { return null; }
+  }
+  if (include !== undefined) {
+    if (!Array.isArray(include)) return null;
+    for (const entry of include) {
+      const value = (entry as Record<string, unknown>)?.[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string") return null;
+      labels.push(value);
+    }
+  }
+  return labels.length === 0 ? null : labels;
+}
+
+/** The shell GitHub selects for a step with no `shell:`: bash only when every runner is a bash-default image and no container is set. */
+function runnerDefaultShell(job: WorkflowJob): string | undefined {
+  if (job.container !== undefined) return undefined;
+  const labels = runnerLabels(job);
+  return labels !== null && labels.every((label) => BASH_DEFAULT_RUNNER.test(label)) ? "bash" : undefined;
+}
 
 type SourceLines = WeakMap<object, Map<string, number>>;
 
@@ -545,11 +598,12 @@ export function assertNpmCiLockfilesRead(source: string, tracked: Set<string>, w
       const run = step.run;
       if (run === undefined) continue;
       const label = `${workflowName === undefined ? "" : `workflow ${workflowName} `}job ${jobName} step ${index + 1}${step.name ? ` (${step.name})` : ""}`;
-      const shell = step.shell ?? defaultShell;
-      if (shell !== undefined && shell !== "bash" &&
+      const shell = step.shell ?? defaultShell ?? runnerDefaultShell(job);
+      if (shell !== "bash" &&
           !EXACT_BLOCK_ALLOWLIST.some((entry) => entry.text === run.replace(/\n+$/, ""))) {
         const shellSource = step.shell != null ? step : defaultShellSource;
         const line = (shellSource === undefined ? undefined : locations.get(shellSource)?.get("shell")) ?? locations.get(step)?.get("run");
+        if (shell === undefined) throw new Error(`${label}: cannot establish the npm ci directory: the job's runner or container does not establish bash as the step's default shell; set shell: bash (physical line ${line})`);
         throw new Error(`${label}: cannot establish the npm ci directory: the step's effective shell is ${shell}, not the default bash (physical line ${line})`);
       }
       const dirs = npmCiLockDirs(run, step["working-directory"] ?? defaultWorkdir, label);

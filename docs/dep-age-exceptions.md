@@ -32,8 +32,12 @@ Refusals name the workflow, job, step and physical line.
 
 A step whose effective shell (its own `shell:`, else its job's
 `defaults.run.shell`, else the workflow's) is not `bash` is refused unless its
-run block is a pinned entry. In unapproved run blocks and the shell files they
-follow, the guard refuses further command-word shapes. The shapes it refuses are
+run block is a pinned entry. When none of those is written, the shell counts as
+`bash` only when the job has no `container:` and every value its `runs-on` can
+take is a GitHub-hosted `ubuntu-*` or `macos-*` label; otherwise the step is
+refused until `shell: bash` is set or its run block is pinned. In unapproved
+run blocks and the shell files they follow, the guard refuses further
+command-word shapes. The shapes it refuses are
 the `#941` cases in `test/check-dep-ages.test.ts`; this page does not restate
 them. It is a best-effort lint over reviewed changes and does not model compound
 commands, so a shape those tests do not name may pass (see Limits below).
