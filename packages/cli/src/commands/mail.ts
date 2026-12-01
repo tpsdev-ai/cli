@@ -1202,11 +1202,13 @@ export async function runMail(args: MailArgs): Promise<void> {
         // Leave the record through the exit wait: the child may still publish.
         const deadline = Date.now() + 5000;
         let started = snapshotRelayPidRecord().state;
-        while (Date.now() < deadline) {
-          started = snapshotRelayPidRecord().state;
+        for (;;) {
           if ((started.kind === "running" || started.kind === "unverified") && started.pid === daemonPid) break;
           if (started.kind === "invalid" || started.kind === "unreadable") break;
+          if (Date.now() >= deadline) break;
           await new Promise((r) => setTimeout(r, 25));
+          // Read after every wait, including the one that ends past the deadline.
+          started = snapshotRelayPidRecord().state;
         }
         if ((started.kind === "running" || started.kind === "unverified") && started.pid === daemonPid) {
           console.log(`Mail relay started: pid=${started.pid}`);

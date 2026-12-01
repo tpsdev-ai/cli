@@ -195,15 +195,26 @@ afterEach(() => {
 describe("relay start and the pid record", () => {
   test(
     "(a) a torn record naming a live process is kept, refused and spawns nothing",
-    () => {
+    async () => {
       const child = spawnSleep();
       const torn = `{"pid":${child.pid},"startToken":"proc:`;
       writeFileSync(relayPid, torn);
       const before = readFileSync(relayPid);
+      const launched = join(home, "launched");
+      const preload = join(home, "spawn-marker.ts");
+      writeFileSync(preload, `
+        import { writeFileSync } from "node:fs";
+        import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
+        relayStartTestHooks.spawn = () => {
+          writeFileSync(${JSON.stringify(launched)}, "spawn called");
+          throw new Error("unexpected spawn");
+        };
+      `);
 
-      const result = runCli(["mail", "relay", "start"]);
+      const result = await runCliAsync(["mail", "relay", "start"], ["--preload", preload]);
 
       expect(result.status).not.toBe(0);
+      expect(existsSync(launched)).toBe(false);
       expect(result.stderr).toContain(relayPid);
       expect(result.stderr).toMatch(/is invalid/);
       expect(result.stderr).toMatch(/by hand/);
@@ -571,6 +582,44 @@ describe("relay start and the pid record", () => {
     }
   }, CASE_TIMEOUT_MS);
 
+  test("a record the child publishes during the last startup wait is read before the timeout path", async () => {
+    const evidence = join(home, "published.json");
+    const preload = join(home, "late-wake.ts");
+    writeFileSync(preload, `
+      import { readFileSync, writeFileSync } from "node:fs";
+      import { spawn } from "node:child_process";
+      import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
+      const realSetTimeout = globalThis.setTimeout;
+      let child;
+      let spawnedAt = 0;
+      relayStartTestHooks.spawn = (...args) => {
+        child = spawn(...args);
+        spawnedAt = Date.now();
+        return child;
+      };
+      // On the first startup wait, let the real daemon publish, then wake after the 5000 ms startup deadline.
+      globalThis.setTimeout = (fn, ms, ...rest) => {
+        if (child === undefined || ms !== 25) return realSetTimeout(fn, ms, ...rest);
+        const pid = child.pid;
+        child = undefined;
+        const limit = Date.now() + 10000;
+        while (Date.now() < limit) {
+          try { if (JSON.parse(readFileSync(${JSON.stringify(relayPid)}, "utf8")).pid === pid) break; } catch {}
+        }
+        writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({ pid, spawnedAt, publishedAt: Date.now() }));
+        return realSetTimeout(fn, Math.max(25, spawnedAt + 5250 - Date.now()), ...rest);
+      };
+    `);
+    const result = await runCliAsync(["mail", "relay", "start"], ["--preload", preload]);
+    const published = JSON.parse(readFileSync(evidence, "utf8"));
+    expect(published.publishedAt - published.spawnedAt).toBeLessThan(5000);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`Mail relay started: pid=${published.pid}`);
+    expect(pidState(published.pid)).toBe("alive");
+    process.kill(published.pid, "SIGTERM");
+    await waitGone(published.pid);
+  }, CASE_TIMEOUT_MS);
+
   test("timed-out CLI exits with a child claim that requires claim removal after child exit", async () => {
     const childPidFile = join(home, "child.pid");
     const signalled = join(home, "child-signalled");
@@ -701,8 +750,6 @@ describe("relay start and the pid record", () => {
     const heldPidFile = join(home, "holder.pid");
     const holdSignal = join(home, "hold-at.json");
     const attempts = join(home, "handoff-attempts");
-    const crossed = join(home, "deadline-crossed");
-    const lateWrites = join(home, "handoff-writes-after-deadline");
     const cliDir = resolve(import.meta.dir, "..");
     const fixture = `
       import { readFileSync, writeFileSync } from "node:fs";
@@ -718,41 +765,28 @@ describe("relay start and the pid record", () => {
         const lock = acquireMailLockSync(relayPidLockRoot(), { timeoutMs: 5000 });
         if (!lock) process.exit(3);
         writeFileSync(${JSON.stringify(heldPidFile)}, String(process.pid));
-        setTimeout(() => { lock.release(); }, 500);
+        // Held from holdAt, about 2000 ms before the shared deadline, for 3500 ms:
+        // past that deadline and inside a fresh ${RELAY_PID_LOCK_TIMEOUT_MS} ms timeout.
+        setTimeout(() => { lock.release(); }, 3500);
       }, 50);
       setInterval(() => {}, 1000);
     `;
     const preload = join(home, "starter-preload.ts");
     writeFileSync(preload, `
-      import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+      import { appendFileSync, writeFileSync } from "node:fs";
       import { spawn } from "node:child_process";
       import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
       import { relayWriteTestHooks } from ${JSON.stringify(RELAY_MODULE)};
       relayStartTestHooks.spawn = () => spawn(process.execPath, ["--eval", ${JSON.stringify(fixture)}],
         { detached: true, env: process.env, stdio: "ignore", cwd: ${JSON.stringify(cliDir)} });
       let first = true;
-      let crossedDeadline = false;
       relayWriteTestHooks.afterTempWrite = () => {
-        if (crossedDeadline) {
-          // A write reached after the hook must succeed, so only the guard can stop it.
-          appendFileSync(${JSON.stringify(lateWrites)}, Date.now() + "\\n");
-          return;
-        }
         appendFileSync(${JSON.stringify(attempts)}, Date.now() + "\\n");
         if (first) {
           first = false;
           writeFileSync(${JSON.stringify(holdSignal)}, JSON.stringify({ holdAt: Date.now() + ${RELAY_PID_LOCK_TIMEOUT_MS} - 2000 }));
         }
         throw new Error("injected handoff write failure");
-      };
-      // The holder has used the lock and released it; cross the deadline under
-      // the lock on the next acquisition so a late one is refused, not published.
-      relayWriteTestHooks.beforeDeadlineCheck = (deadline) => {
-        if (!existsSync(${JSON.stringify(heldPidFile)})) return;
-        const enteredAt = Date.now();
-        while (Date.now() < deadline) {}
-        crossedDeadline = true;
-        appendFileSync(${JSON.stringify(crossed)}, JSON.stringify({ deadline, enteredAt, exitedAt: Date.now() }) + "\\n");
       };
     `);
     let childPid: number | undefined;
@@ -762,15 +796,16 @@ describe("relay start and the pid record", () => {
       childPid = Number(readFileSync(childPidFile, "utf8"));
       const claim = JSON.parse(readFileSync(relayPid, "utf8"));
       const tried = readFileSync(attempts, "utf8").trim().split("\n").map(Number);
-      const crossing = JSON.parse(readFileSync(crossed, "utf8"));
       expect(first.status).toBe(1);
       expect(first.stderr).toContain(`within ${RELAY_PID_LOCK_TIMEOUT_MS} ms`);
+      // The shared budget gives up while the holder still has the lock; a fresh
+      // per-retry timeout would acquire it after the release and report the injected failure.
+      const lockTimeout = /could not be acquired within (\d+) ms; refusing to update the relay start claim\./.exec(first.stderr);
+      expect(lockTimeout).not.toBeNull();
+      expect(Number(lockTimeout![1])).toBeLessThan(RELAY_PID_LOCK_TIMEOUT_MS);
       expect(existsSync(heldPidFile)).toBe(true);
       expect(pidState(childPid)).toBe("alive");
       expect(tried.length).toBeGreaterThan(1);
-      expect(crossing.enteredAt).toBeLessThan(crossing.deadline);
-      expect(crossing.exitedAt).toBeGreaterThanOrEqual(crossing.deadline);
-      expect(existsSync(lateWrites)).toBe(false);
       expect(claim.pid).not.toBe(childPid);
       expect(tried[tried.length - 1]! - tried[0]!).toBeGreaterThanOrEqual(RELAY_PID_LOCK_TIMEOUT_MS / 2);
       expect(returned - tried[0]!).toBeLessThan(RELAY_PID_LOCK_TIMEOUT_MS + 3000);
