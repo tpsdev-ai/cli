@@ -381,11 +381,15 @@ export class MailRecordLayoutError extends Error {
 const RECORD_DIR_NAMES = ["new", "cur", "dlq"] as const;
 
 /**
- * Whether `recordDir` is the same directory (device and inode) as one of
- * `root`'s `new/`, `cur/` and `dlq/` directories. Identity keeps an alias
- * spelled through a symlink or a different letter case valid.
+ * Whether `recordDir` is the same directory (device and inode) as EXACTLY ONE
+ * of `root`'s `new/`, `cur/` and `dlq/` directories. Identity keeps an alias
+ * spelled through a symlink or a different letter case valid. A directory
+ * that matches more than one of the reserved names is refused: the ack's
+ * keep-or-delete choice depends on which reserved name the record sits
+ * under, so an ambiguous layout must not be updated.
  */
 function isMaildirRecordDirectory(recordDir: string, root: string): boolean {
+  let matches = 0;
   for (const name of RECORD_DIR_NAMES) {
     let candidate: string;
     try {
@@ -393,9 +397,9 @@ function isMaildirRecordDirectory(recordDir: string, root: string): boolean {
     } catch {
       continue;
     }
-    if (sameDirectory(recordDir, candidate)) return true;
+    if (sameDirectory(recordDir, candidate)) matches++;
   }
-  return false;
+  return matches === 1;
 }
 
 /** The exact name updateExistingRecord writes beside a record it replaces. */
@@ -520,6 +524,27 @@ export function updateExistingRecord<T extends object>(
      * `envelopeId`) and refuse with `withheld` instead of mutating.
      */
     withholdPlacement?: boolean;
+    /**
+     * Delete the record instead of rewriting it: `mutate` still runs and its
+     * result is returned as `updated`; nothing is written first. A delete that
+     * finds the record gone returns `gone`; any other failed delete throws.
+     */
+    remove?: boolean;
+    /**
+     * cli#1098: delete the record unless its PHYSICAL directory (resolved under
+     * the lock, as the identity check below does) is `<root>/<name>`; keep and
+     * rewrite it there. Chosen by identity, not by the path's spelling, so an
+     * aliased path to `cur/` keeps the record. An explicit `remove` takes
+     * precedence over this option; the mail-redelivery test "an explicit remove
+     * takes precedence over removeUnlessIn for a cur/ record" pins it.
+     */
+    removeUnlessIn?: string;
+    /**
+     * cli#1104: with a removal, also unlink a `dlq/` record's `<record>.reason`
+     * sidecar, when it has one. A missing sidecar is not an error; any other
+     * failure to unlink it is reported on stderr and does not fail the removal.
+     */
+    removeReasonSidecar?: boolean;
   },
 ): UpdateExistingResult<T> {
   path = resolve(path);
@@ -596,13 +621,43 @@ export function updateExistingRecord<T extends object>(
       }
     }
     if (options.snapshot && JSON.stringify(fresh) !== JSON.stringify(options.snapshot)) return { status: "changed" };
-    if (options.withholdPlacement && basename(dirname(path)) === "cur") {
+    const physicallyIn = (name: string): boolean => sameDirectory(realRecordDir, join(realRoot, name));
+    const remove = options.remove ?? (options.removeUnlessIn !== undefined && !physicallyIn(options.removeUnlessIn));
+    if (options.withholdPlacement && physicallyIn("cur")) {
       const reason = placementRefusal(mailboxReplayStore(root), basename(path), (fresh as { envelopeId?: unknown }).envelopeId);
       if (reason !== null) return { status: "withheld", reason };
     }
     const updated = mutate(fresh);
     if (updated === null) return { status: "changed" };
     if (!lstatSync(path).isFile()) throw new MailRecordFileTypeError(path);
+    if (remove) {
+      // Before the record's unlink, so an error rethrown here leaves the record.
+      let inDlq = false;
+      if (options.removeReasonSidecar) {
+        try {
+          inDlq = physicallyIn("dlq");
+        } catch (err: any) {
+          if (err?.code !== "ENOENT" || err?.path !== join(realRoot, "dlq")) throw err;
+        }
+      }
+      try {
+        unlinkSync(path);
+      } catch (err: any) {
+        if (err?.code === "ENOENT") return { status: "gone" };
+        throw Object.assign(new Error(`cannot remove ${path}: ${err?.message ?? String(err)}`), { code: err?.code, path });
+      }
+      if (inDlq) {
+        const sidecar = `${path}.reason`;
+        try {
+          unlinkSync(sidecar);
+        } catch (err: any) {
+          if (err?.code !== "ENOENT") {
+            console.error(`[mail] could not remove ${sidecar}: ${err?.message ?? String(err)}`);
+          }
+        }
+      }
+      return { status: "updated", record: updated };
+    }
     fd = openSync(scratchPath, "wx", 0o600);
     writeFileSync(fd, JSON.stringify(updated, null, 2), "utf-8");
     fsyncSync(fd);
@@ -2236,6 +2291,12 @@ export function setBridgeSentAtPath(path: string, sentAt: string, mailboxRoot: s
 }
 
 export function ackMessageAtPath(path: string, mailboxRoot: string): MailMessage {
+  // cli#1098: an acked cur/ record is kept, stamped, as the openclaw-tps-mail
+  // ack keeps it, so a reply obligation's receipt scan still finds a delivered
+  // reply after the recipient acks it; the record can later be removed by GC
+  // or archived outside GC's scan. A new/ or dlq/ record is deleted instead,
+  // with nothing written to it first (a later check could promote or re-drive
+  // it, and promote() clears a stamp); a failed delete fails the ack.
   const result = updateExistingRecord<MailMessage>(path, (msg) => {
     msg.read = true;
     msg.ackedAt = new Date().toISOString();
@@ -2246,18 +2307,7 @@ export function ackMessageAtPath(path: string, mailboxRoot: string): MailMessage
     delete msg.checkedOutBy;
     delete msg.retryAfter;
     return msg;
-  }, { mailboxRoot, afterWrite: () => {
-    // Remove the file from cur/ now that it's acked. There is NO ack audit trail
-    // behind this: `logEvent()` writes to the mailbox `archive.db` (archive.ts),
-    // whose event set is only "sent" | "read" | "listed" — there is no "ack"
-    // event. No durable ack audit trail is guaranteed (if the unlink below fails,
-    // the ackedAt marker written above stays in the file), and nothing binds an archive row to the record's
-    // verification verdict or `envelopeId`. (Logging an event before the unlink
-    // would be better, but it would not be an ack trail without an ack event type
-    // and that binding — so the comment says what is true rather than claiming a
-    // trail we do not have.)
-    try { unlinkSync(path); } catch { /* best effort — don't fail ack if cleanup fails */ }
-  }, withholdPlacement: true });
+  }, { mailboxRoot, removeUnlessIn: "cur", removeReasonSidecar: true, withholdPlacement: true });
   if (result.status === "withheld") throw new Error(`mail action refused: ${result.reason}; not acked`);
   if (result.status !== "updated") throw new Error(`ENOENT: mail record gone: ${path}`);
   return result.record;
