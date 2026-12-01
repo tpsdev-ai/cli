@@ -589,10 +589,17 @@ describe("relay start and the pid record", () => {
       import { readFileSync, writeFileSync } from "node:fs";
       import { spawn } from "node:child_process";
       import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
+      import { relayPidLockRoot } from ${JSON.stringify(RELAY_MODULE)};
+      import { acquireMailLockSync } from ${JSON.stringify(resolve(import.meta.dir, "../src/utils/mail-lock.ts"))};
       const realSetTimeout = globalThis.setTimeout;
       let child;
+      let lock;
       let spawnedAt = 0;
+      // Hold the record lock from the spawn until the first startup wait, so the
+      // daemon's publication cannot land before the starter's first snapshot.
       relayStartTestHooks.spawn = (...args) => {
+        lock = acquireMailLockSync(relayPidLockRoot(), { timeoutMs: 5000 });
+        if (!lock) throw new Error("could not hold the record lock");
         child = spawn(...args);
         spawnedAt = Date.now();
         return child;
@@ -602,6 +609,7 @@ describe("relay start and the pid record", () => {
         if (child === undefined || ms !== 25) return realSetTimeout(fn, ms, ...rest);
         const pid = child.pid;
         child = undefined;
+        lock.release();
         const limit = Date.now() + 10000;
         while (Date.now() < limit) {
           try { if (JSON.parse(readFileSync(${JSON.stringify(relayPid)}, "utf8")).pid === pid) break; } catch {}
