@@ -745,6 +745,68 @@ describe("relay start and the pid record", () => {
     }
   }, CASE_TIMEOUT_MS);
 
+  test("a deadline crossed under the lock on the first handoff attempt reports the deadline refusal and keeps the claim", async () => {
+    const childPidFile = join(home, "child.pid");
+    const checks = join(home, "deadline-checks");
+    const crossed = join(home, "deadline-crossed");
+    const writes = join(home, "handoff-writes");
+    const preload = join(home, "starter-preload.ts");
+    const fixture = `
+      import { writeFileSync } from "node:fs";
+      process.on("SIGTERM", () => {});
+      writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+      setInterval(() => {}, 1000);
+    `;
+    writeFileSync(preload, `
+      import { appendFileSync } from "node:fs";
+      import { spawn } from "node:child_process";
+      import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
+      import { relayWriteTestHooks } from ${JSON.stringify(RELAY_MODULE)};
+      relayStartTestHooks.spawn = () => spawn(process.execPath, ["--eval", ${JSON.stringify(fixture)}],
+        { detached: true, env: process.env, stdio: "ignore" });
+      // No failure is injected: a write reached here would succeed, so only the guard can stop it.
+      relayWriteTestHooks.afterTempWrite = () => {
+        appendFileSync(${JSON.stringify(writes)}, Date.now() + "\\n");
+      };
+      // Cross the deadline under the lock on the first handoff attempt.
+      relayWriteTestHooks.beforeDeadlineCheck = (deadline) => {
+        appendFileSync(${JSON.stringify(checks)}, Date.now() + "\\n");
+        const enteredAt = Date.now();
+        while (Date.now() < deadline) {}
+        appendFileSync(${JSON.stringify(crossed)}, JSON.stringify({ deadline, enteredAt, exitedAt: Date.now() }) + "\\n");
+      };
+    `);
+    let childPid: number | undefined;
+    try {
+      const first = await runCliAsync(["mail", "relay", "start"], ["--preload", preload], CLI_TIMEOUT_MS + 5000);
+      childPid = Number(readFileSync(childPidFile, "utf8"));
+      const claim = JSON.parse(readFileSync(relayPid, "utf8"));
+      const checked = readFileSync(checks, "utf8").trim().split("\n");
+      const crossing = JSON.parse(readFileSync(crossed, "utf8"));
+      expect(first.status).toBe(1);
+      expect(first.stderr).toContain(`child (pid ${childPid}) exit not confirmed; SIGTERM sent.`);
+      expect(first.stderr).toContain(`The claim at ${relayPid} still names the starter pid ${claim.pid}.`);
+      expect(first.stderr).toContain(`within ${RELAY_PID_LOCK_TIMEOUT_MS} ms (Mail relay pid record lock ${relayPidLockRoot()}`);
+      expect(first.stderr).toContain("was acquired after the handoff deadline; refusing to update the relay start claim.).");
+      expect(claim.relayClaim).toBe(true);
+      expect(claim.pid).not.toBe(childPid);
+      expect(pidState(childPid)).toBe("alive");
+      expect(checked).toHaveLength(1);
+      expect(crossing.enteredAt).toBeLessThan(crossing.deadline);
+      expect(crossing.exitedAt).toBeGreaterThanOrEqual(crossing.deadline);
+      expect(existsSync(writes)).toBe(false);
+    } finally {
+      if (childPid === undefined) {
+        try {
+          childPid = Number(readFileSync(childPidFile, "utf8"));
+        } catch {
+          /* pid unavailable */
+        }
+      }
+      if (childPid !== undefined && Number.isInteger(childPid) && childPid > 1) killPid(childPid);
+    }
+  }, CASE_TIMEOUT_MS);
+
   test("the handoff keeps one lock budget across retries under contention", async () => {
     const childPidFile = join(home, "child.pid");
     const heldPidFile = join(home, "holder.pid");
