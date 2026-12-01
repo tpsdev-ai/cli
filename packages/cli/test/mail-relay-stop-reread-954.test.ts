@@ -1,6 +1,7 @@
 /**
  * cli#954 — `mail relay stop` re-reads the pid record immediately before
- * signalling under the record lock; changed bytes refuse the signal.
+ * signalling under the record lock; bytes that differ between the first read and
+ * the locked pre-signal read refuse the signal.
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

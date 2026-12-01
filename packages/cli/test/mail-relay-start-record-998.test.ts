@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { acquireMailLockSync, pidState, processStartToken, type MailLock } from "@tpsdev-ai/agent";
-import { readPidFile } from "../src/utils/pid-file.js";
+import { readPidFile, removePidFile } from "../src/utils/pid-file.js";
 import {
   RELAY_PID_LOCK_TIMEOUT_MS,
   claimRelayPidRecord,
@@ -15,13 +15,14 @@ import {
   serializeRelayClaimRecord,
   writeRelayPidRecordAtomically,
 } from "../src/utils/mail-relay.js";
-import { relayStartTestHooks, runMail, setRelayPidRemoval } from "../src/commands/mail.js";
+import { relayStartTestHooks, runMail, setRelayPidRemoval, setRelayStopSignal } from "../src/commands/mail.js";
 import { patchShared } from "./helpers/patch-shared.js";
 import { PROC_START_TOKENS_PRELOAD, stageProcStartTokens } from "../../../test/helpers/start-token-source-test.js";
 
 const RELAY_MODULE = resolve(import.meta.dir, "../src/utils/mail-relay.ts");
 const MAIL_MODULE = resolve(import.meta.dir, "../src/commands/mail.ts");
 const TPS_BIN = resolve(import.meta.dir, "../bin/tps.ts");
+const MAIL_LOCK_MODULE = resolve(import.meta.dir, "../src/utils/mail-lock.ts");
 const CASE_TIMEOUT_MS = 30_000;
 const CLI_TIMEOUT_MS = 20_000;
 const WAIT_DEADLINE_MS = 10_000;
@@ -156,6 +157,32 @@ function expectClaimRemedy(message: string, claimantPid: number): void {
   expect(message).toContain(`Inspect ps -p ${claimantPid} -o pid=,command= and ps -eo pid=,command= for tps mail relay _run ${join(home, ".tps", "mail")} processes.`);
   expect(message).toContain(`Stop any relay or start process found for this mailbox by its pid, then remove ${relayPid}.`);
   expect(message).not.toContain("tps mail relay status");
+}
+
+/** Ask another process, through the agent lock API, whether the real record lock is free now. */
+function probeRecordLock(): string {
+  const result = spawnSync(process.execPath, ["--eval", `
+    import { acquireMailLockSync } from ${JSON.stringify(MAIL_LOCK_MODULE)};
+    import { relayPidLockRoot } from ${JSON.stringify(RELAY_MODULE)};
+    const lock = acquireMailLockSync(relayPidLockRoot(), { timeoutMs: 200 });
+    if (lock) { lock.release(); console.log("free"); } else { console.log("held"); }
+  `], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: CLI_TIMEOUT_MS });
+  return (result.stdout ?? "").trim() || `probe failed: ${result.stderr ?? ""}`;
+}
+
+/** Take the real record lock in another process; the returned file appears once it is held. */
+function holdRecordLockElsewhere(): string {
+  const held = join(home, "holder-has-lock");
+  spawnScript(`
+    import { writeFileSync } from "node:fs";
+    import { acquireMailLockSync } from ${JSON.stringify(MAIL_LOCK_MODULE)};
+    import { relayPidLockRoot } from ${JSON.stringify(RELAY_MODULE)};
+    const lock = acquireMailLockSync(relayPidLockRoot(), { timeoutMs: 10000 });
+    if (!lock) process.exit(3);
+    writeFileSync(${JSON.stringify(held)}, String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  return held;
 }
 
 /** Kill a relay recorded at the path, by that recorded pid. */
@@ -468,6 +495,85 @@ describe("relay start and the pid record", () => {
     }
   }, CASE_TIMEOUT_MS);
 
+  test("stop holds the real record lock when it signals and when it removes the record", async () => {
+    const child = spawnSleep();
+    writeFileSync(relayPid, record(child.pid, processStartToken(child.pid)));
+    const observed: { signal?: string; removal?: string } = {};
+    const previousSignal = setRelayStopSignal((pid) => {
+      observed.signal = probeRecordLock();
+      process.kill(pid, "SIGTERM");
+    });
+    const previousRemoval = setRelayPidRemoval((path) => {
+      observed.removal = probeRecordLock();
+      return removePidFile(path);
+    });
+    try {
+      await runMail({ action: "relay", agent: "stop" });
+    } finally {
+      setRelayStopSignal(previousSignal);
+      setRelayPidRemoval(previousRemoval);
+    }
+    expect(observed.signal).toBe("held");
+    expect(observed.removal).toBe("held");
+    expect(existsSync(relayPid)).toBe(false);
+    await waitGone(child.pid);
+  }, CASE_TIMEOUT_MS);
+
+  test("stop sends no signal while another process holds the real record lock", async () => {
+    const child = spawnSleep();
+    const original = record(child.pid, processStartToken(child.pid));
+    writeFileSync(relayPid, original);
+    const held = holdRecordLockElsewhere();
+    await waitUntil(() => existsSync(held), "another process to hold the record lock");
+    const signals: number[] = [];
+    const previousSignal = setRelayStopSignal((pid) => {
+      signals.push(pid);
+    });
+    try {
+      await expect(runMail({ action: "relay", agent: "stop" })).rejects.toThrow("refusing to stop the relay.");
+    } finally {
+      setRelayStopSignal(previousSignal);
+    }
+    expect(signals).toEqual([]);
+    expect(readFileSync(relayPid, "utf8")).toBe(original);
+    expect(pidState(child.pid)).toBe("alive");
+  }, CASE_TIMEOUT_MS);
+
+  test("stop keeps the record when another process holds the real record lock at the final removal", async () => {
+    const childReady = join(home, "relay-ready");
+    let held = "";
+    const relay = spawnScript(`
+      import { existsSync, writeFileSync } from "node:fs";
+      process.on("SIGTERM", () => {
+        setInterval(() => { if (existsSync(${JSON.stringify(join(home, "holder-has-lock"))})) process.exit(0); }, 10);
+      });
+      writeFileSync(${JSON.stringify(childReady)}, "ready");
+      setInterval(() => {}, 1000);
+    `);
+    await waitUntil(() => existsSync(childReady), "the relay stand-in to start");
+    const original = record(relay.pid, processStartToken(relay.pid));
+    writeFileSync(relayPid, original);
+    const removals: string[] = [];
+    // The stand-in exits only after another process holds the lock that the stop released after signalling.
+    const previousSignal = setRelayStopSignal((pid) => {
+      held = holdRecordLockElsewhere();
+      process.kill(pid, "SIGTERM");
+    });
+    const previousRemoval = setRelayPidRemoval((path) => {
+      removals.push(path);
+      return removePidFile(path);
+    });
+    try {
+      await expect(runMail({ action: "relay", agent: "stop" })).rejects.toThrow("refusing to remove the relay pid record.");
+    } finally {
+      setRelayStopSignal(previousSignal);
+      setRelayPidRemoval(previousRemoval);
+    }
+    expect(existsSync(held)).toBe(true);
+    expect(removals).toEqual([]);
+    expect(readFileSync(relayPid, "utf8")).toBe(original);
+  }, CASE_TIMEOUT_MS);
+
   test("failed claim unlink reports the retained claim and remedy", async () => {
     const restoreSpawn = patchShared(relayStartTestHooks, "spawn", () => { throw new Error("injected spawn failure"); });
     const previous = setRelayPidRemoval(() => { throw new Error("injected unlink failure"); });
@@ -551,6 +657,20 @@ describe("relay start and the pid record", () => {
     }
     expect(existsSync(claimPath)).toBe(false);
     expect(readdirSync(home).filter((name) => name.includes(".relay.pid.tmp."))).toEqual([]);
+  });
+
+  test("a claim at a path that already holds a record fails with EEXIST and keeps that record", () => {
+    const original = record(11111, "proc:1");
+    writeFileSync(relayPid, original);
+    let error: NodeJS.ErrnoException | undefined;
+    try {
+      claimRelayPidRecord(relayPid, serializeRelayClaimRecord(4321, null));
+    } catch (caught) {
+      error = caught as NodeJS.ErrnoException;
+    }
+    expect(error?.code).toBe("EEXIST");
+    expect(readFileSync(relayPid, "utf8")).toBe(original);
+    expect(readdirSync(dirname(relayPid)).filter((name) => name.includes(".relay.pid.tmp."))).toEqual([]);
   });
 
   test("startup timeout waits for the delayed child to exit before releasing the claim", async () => {
