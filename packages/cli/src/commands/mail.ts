@@ -1177,7 +1177,7 @@ export async function runMail(args: MailArgs): Promise<void> {
               : changedRecord(current.raw);
           }
         };
-        // Spawn relay as detached background process
+        // Spawn the relay daemon.
         const { spawn } = await import("node:child_process");
         let daemon: import("node:child_process").ChildProcess;
         try {
