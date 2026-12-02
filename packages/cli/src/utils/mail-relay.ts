@@ -13,6 +13,7 @@ import {
   existsSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -118,6 +119,37 @@ export function relayPidLockRoot(path: string = relayPidPath()): string {
   return `${path}.lock`;
 }
 
+/** Ensure the relay lock root is a real directory before the lock API walks
+ *  it. A symlink or other non-directory is refused: the shared lock API follows
+ *  a symlink into its target, and every mailbox uses that API, so the refusal
+ *  belongs here, on the relay's own root. */
+function ensureRelayPidLockRoot(root: string): void {
+  let entry: ReturnType<typeof lstatSync>;
+  try {
+    entry = lstatSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(dirname(root), { recursive: true });
+    try {
+      mkdirSync(root);
+      return;
+    } catch (mkErr) {
+      if ((mkErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkErr;
+      entry = lstatSync(root);
+    }
+  }
+  if (entry.isSymbolicLink()) {
+    throw new Error(
+      `Mail relay pid record lock root ${root} is a symbolic link; refusing to use it. Remove the symlink at ${root} and retry.`,
+    );
+  }
+  if (!entry.isDirectory()) {
+    throw new Error(
+      `Mail relay pid record lock root ${root} is not a directory; refusing to use it. Remove ${root} and retry.`,
+    );
+  }
+}
+
 /** Hold the relay pid record lock across a synchronous critical section. A
  *  timeout is a refusal, not a proceed. A caller with a shared budget passes
  *  the remaining time and the deadline; the deadline is re-checked under the
@@ -128,6 +160,7 @@ export function withRelayPidLock<T>(
   budget?: { timeoutMs?: number; deadline?: number },
 ): T {
   const root = relayPidLockRoot();
+  ensureRelayPidLockRoot(root);
   const timeoutMs = budget?.timeoutMs ?? RELAY_PID_LOCK_TIMEOUT_MS;
   const lock = acquireMailLockSync(root, { timeoutMs });
   if (lock === null) {
