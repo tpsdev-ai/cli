@@ -850,7 +850,7 @@ export async function runMail(args: MailArgs): Promise<void> {
 
     case "relay": {
       const relayAction = args.agent ?? "status"; // relay start|stop|status
-      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS, relayChildHasExited } = await import("../utils/mail-relay.js");
+      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS, relayChildExitState } = await import("../utils/mail-relay.js");
       const { join } = await import("node:path");
       const { homeDir } = await import("../utils/home.js");
       const mailDir = join(homeDir(), ".tps", "mail");
@@ -1159,15 +1159,17 @@ export async function runMail(args: MailArgs): Promise<void> {
           : `The pid record at ${path} changed; inspect it before removing it.`;
         // Hoisted so the locked handoff can report a child that exited there.
         let exited = false;
-        const claimResult = (liveChildPid?: number, budget?: { timeoutMs: number; deadline: number }, childExited?: () => boolean): string => {
+        const claimResult = (liveChildPid?: number, budget?: { timeoutMs: number; deadline: number }, childState?: () => import("../utils/mail-relay.js").RelayChildExitState): string => {
           if (liveChildPid !== undefined) relayStartTestHooks.beforeHandoffClaim?.();
           try {
             return withRelayPidLock("update the relay start claim", () => {
               const current = snapshotPidRecord(path);
               if (liveChildPid !== undefined) {
                 // Probe before the changed-record return: an exit must be
-                // reported even when another writer replaced the record.
-                if (childExited?.()) {
+                // reported even when another writer replaced the record. Only
+                // a confirmed exit releases the claim; a probe that cannot
+                // tell is handled as a live child.
+                if (childState?.() === "exited") {
                   exited = true;
                   if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
                   // The child exited between the pre-lock sample and this write.
@@ -1187,8 +1189,9 @@ export async function runMail(args: MailArgs): Promise<void> {
               return changedRecord(current.raw);
             }, budget);
           } catch (error) {
-            if (childExited?.()) exited = true;
-            if (liveChildPid !== undefined && !childExited?.()) throw error;
+            const state = exited ? "exited" : childState?.();
+            if (state === "exited") exited = true;
+            if (liveChildPid !== undefined && state !== "exited") throw error;
             const current = snapshotPidRecord(path);
             return pidRecordBytesEqual(current.raw, claimBytes)
               ? `The claim was not released; inspect ${path} and remove it if no relay start or daemon is running.`
@@ -1267,7 +1270,7 @@ export async function runMail(args: MailArgs): Promise<void> {
           const remaining = handoffDeadline - Date.now();
           if (handoffError !== undefined && remaining <= 0) break;
           try {
-            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline }, () => relayChildHasExited(daemonPid, daemon.exitCode, daemon.signalCode));
+            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline }, () => relayChildExitState(daemonPid, daemon.exitCode, daemon.signalCode));
           } catch (error) {
             if (error instanceof RelayPidLockDeadlineError) {
               // The deadline, not another handoff failure, stopped the retries;

@@ -193,44 +193,91 @@ export function serializeRelayClaimRecord(pid: number, startToken: string | null
   return `${JSON.stringify({ pid, startToken, relayClaim: true })}\n`;
 }
 
-/** True when the child has exited, judged by the ChildProcess fields or by the
+/** The relay child's exit state. `exited` needs positive evidence; `unknown`
+ *  means the probe could not tell, and is never read as an exit. */
+export type RelayChildExitState = "exited" | "alive" | "unknown";
+
+/** How long the `ps` state read may run before it counts as a failed probe. */
+const RELAY_CHILD_PS_TIMEOUT_MS = 2000;
+
+/** Test seam for the child exit probe; every field is unset in production.
+ *  `branch` forces the /proc or the `ps` state read on any platform;
+ *  `readProcStat` and `runPs` replace those reads so a test can fail them. */
+export const relayChildProbeTestHooks: {
+  branch?: "proc" | "ps";
+  readProcStat?: (path: string) => string;
+  runPs?: (args: string[]) => { status: number | null; stdout: string | null; error?: Error };
+} = {};
+
+/** The relay child's exit state, judged by the ChildProcess fields and by the
  *  operating system. The lock wait is synchronous, so the fields, which Node
  *  sets on its event loop, can still be null for a child that has exited; the
- *  OS probe sees it. An unreaped child of ours cannot have its pid reused, so
- *  no start-token comparison is needed. */
-export function relayChildHasExited(
+ *  OS probe sees it. `exited` only on an exit field, `kill(pid, 0)` refused
+ *  with ESRCH, or a successful state read showing `Z`; `alive` on a successful
+ *  read showing any other state; `unknown` on any probe failure (`kill`
+ *  refused otherwise, an unreadable or unparsable /proc stat, a `ps` that is
+ *  missing, fails, times out or prints no state). An unreaped child of ours
+ *  cannot have its pid reused, so no start-token comparison is needed. */
+export function relayChildExitState(
   pid: number,
   exitCode: number | null,
   signalCode: NodeJS.Signals | null,
-): boolean {
-  if (exitCode !== null || signalCode !== null) return true;
-  return osProcessHasExited(pid);
+): RelayChildExitState {
+  if (exitCode !== null || signalCode !== null) return "exited";
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "exited" : "unknown";
+  }
+  const branch = relayChildProbeTestHooks.branch ?? (process.platform === "linux" ? "proc" : "ps");
+  return branch === "proc" ? procStatExitState(pid) : psExitState(pid);
 }
 
-/** True when the pid is gone or a zombie. Linux reads the state in
- *  /proc/<pid>/stat; elsewhere `ps` reports the same state. */
-function osProcessHasExited(pid: number): boolean {
-  if (process.platform === "linux") {
-    let stat: string;
-    try {
-      stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
-      throw error;
-    }
-    // The state is the first field after the parenthesised comm; find the last
-    // ')' so a comm containing one does not shift the parse.
-    const close = stat.lastIndexOf(")");
-    return close >= 0 && stat.slice(close + 2, close + 3) === "Z";
+/** A process state letter: `Z` (zombie) is an exit, any other letter is alive. */
+function exitStateOfLetter(letter: string | undefined): RelayChildExitState {
+  if (letter === undefined || !/^[A-Za-z]$/.test(letter)) return "unknown";
+  return letter === "Z" ? "exited" : "alive";
+}
+
+/** The state in /proc/<pid>/stat (Linux). */
+function procStatExitState(pid: number): RelayChildExitState {
+  let stat: string;
+  try {
+    const path = `/proc/${pid}/stat`;
+    stat = relayChildProbeTestHooks.readProcStat
+      ? relayChildProbeTestHooks.readProcStat(path)
+      : readFileSync(path, "utf-8");
+  } catch {
+    return "unknown";
   }
-  const probe = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
-    encoding: "utf-8",
-    env: { ...process.env, LC_ALL: "C" },
-  });
-  if (probe.error) throw probe.error;
-  if (probe.status !== 0) return true;
+  // The state is the first field after the parenthesised comm; find the last
+  // ')' so a comm containing one does not shift the parse.
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return "unknown";
+  return exitStateOfLetter(/^ ([A-Za-z]) /.exec(stat.slice(close + 1))?.[1]);
+}
+
+/** The state `ps` reports (every platform but Linux). */
+function psExitState(pid: number): RelayChildExitState {
+  const args = ["-o", "stat=", "-p", String(pid)];
+  let probe: { status: number | null; stdout: string | null; error?: Error };
+  try {
+    probe = relayChildProbeTestHooks.runPs
+      ? relayChildProbeTestHooks.runPs(args)
+      : spawnSync("ps", args, {
+          encoding: "utf-8",
+          timeout: RELAY_CHILD_PS_TIMEOUT_MS,
+          stdio: ["ignore", "pipe", "ignore"],
+          env: { ...process.env, LC_ALL: "C" },
+        });
+  } catch {
+    return "unknown";
+  }
+  if (probe.error || probe.status !== 0) return "unknown";
+  // One state word, its letter first (`Ss`, `R+`, `Z`).
   const state = (probe.stdout ?? "").trim();
-  return state === "" || state.startsWith("Z");
+  if (!/^[A-Za-z]\S*$/.test(state)) return "unknown";
+  return exitStateOfLetter(state[0]);
 }
 
 function isRelayClaim(raw: Buffer | null): boolean {

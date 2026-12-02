@@ -2857,7 +2857,7 @@ describe("the workflow guard follows invoked scripts and local composite actions
       for (const entry of report.unresolved) unresolved.add(entry);
     }
     expect(installs).toBe(5);
-    expect(followed.size).toBe(29);
+    expect(followed.size).toBe(30);
     const allowed = new Set(
       UNRESOLVED_INVOCATION_ALLOWLIST.map((entry) => `${entry.script} (line ${entry.line}): ${entry.token}`),
     );
