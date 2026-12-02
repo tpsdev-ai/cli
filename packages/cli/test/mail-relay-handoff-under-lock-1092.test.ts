@@ -1,3 +1,5 @@
+import { createPatchShared } from "./helpers/patch-shared.js";
+const patchShared = createPatchShared();
 /** cli#1092 slice 1 — the relay child's exit is re-checked under the record
  *  lock, and a symlinked record-lock root is refused. */
 import { spawnSync } from "node:child_process";
@@ -75,10 +77,11 @@ function killRecordedPid(path: string): void {
   }
 }
 
+/** Restore functions for the in-process probe-hook patches, oldest first. */
+const probeHookRestores: Array<() => void> = [];
+
 function resetProbeHooks(): void {
-  delete relayChildProbeTestHooks.branch;
-  delete relayChildProbeTestHooks.readProcStat;
-  delete relayChildProbeTestHooks.runPs;
+  while (probeHookRestores.length > 0) probeHookRestores.pop()!();
 }
 
 /** Preload lines that make the relay start spawn a live child which ignores
@@ -589,11 +592,11 @@ describe("the relay child exit probe is three-state (cli#1092)", () => {
   test("a pid refused with ESRCH is exited even when every state read fails", () => {
     for (const branch of ["proc", "ps"] as const) {
       resetProbeHooks();
-      relayChildProbeTestHooks.branch = branch;
-      relayChildProbeTestHooks.readProcStat = () => {
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", branch));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "readProcStat", () => {
         throw Object.assign(new Error("EACCES: forced"), { code: "EACCES" });
-      };
-      relayChildProbeTestHooks.runPs = () => ({ status: 1, stdout: "" });
+      }));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "runPs", () => ({ status: 1, stdout: "" })));
       expect([branch, relayChildExitState(CHILD_PID, null, null)]).toEqual([branch, "exited"]);
     }
   });
@@ -612,8 +615,8 @@ describe("the relay child exit probe is three-state (cli#1092)", () => {
     ];
     for (const [name, read, want] of procCases) {
       resetProbeHooks();
-      relayChildProbeTestHooks.branch = "proc";
-      relayChildProbeTestHooks.readProcStat = read;
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", "proc"));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "readProcStat", read));
       expect([`proc ${name}`, relayChildExitState(pid, null, null)]).toEqual([`proc ${name}`, want]);
     }
     const psCases: Array<[string, () => { status: number | null; stdout: string | null; error?: Error }, string]> = [
@@ -632,24 +635,24 @@ describe("the relay child exit probe is three-state (cli#1092)", () => {
     ];
     for (const [name, run, want] of psCases) {
       resetProbeHooks();
-      relayChildProbeTestHooks.branch = "ps";
-      relayChildProbeTestHooks.runPs = run;
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", "ps"));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "runPs", run));
       expect([`ps ${name}`, relayChildExitState(pid, null, null)]).toEqual([`ps ${name}`, want]);
     }
     // The real reads see the live child as alive.
     resetProbeHooks();
-    relayChildProbeTestHooks.branch = "ps";
+    probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", "ps"));
     expect(["real ps", relayChildExitState(pid, null, null)]).toEqual(["real ps", "alive"]);
     if (existsSync(`/proc/${pid}/stat`)) {
-      relayChildProbeTestHooks.branch = "proc";
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", "proc"));
       expect(["real /proc", relayChildExitState(pid, null, null)]).toEqual(["real /proc", "alive"]);
     }
   });
 
   test("an exit field is exited even when the state read shows the pid running", () => {
     const pid = spawnSleep().pid;
-    relayChildProbeTestHooks.branch = "ps";
-    relayChildProbeTestHooks.runPs = () => ({ status: 0, stdout: "Ss\n" });
+    probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", "ps"));
+    probeHookRestores.push(patchShared(relayChildProbeTestHooks, "runPs", () => ({ status: 0, stdout: "Ss\n" })));
     expect(relayChildExitState(pid, null, null)).toBe("alive");
     expect(relayChildExitState(pid, 0, null)).toBe("exited");
     expect(relayChildExitState(pid, null, "SIGKILL")).toBe("exited");
@@ -658,9 +661,9 @@ describe("the relay child exit probe is three-state (cli#1092)", () => {
   test.skipIf(!killOneRefusedWithEperm())("a pid refused with EPERM is unknown, whatever its state reads say", () => {
     for (const branch of ["proc", "ps"] as const) {
       resetProbeHooks();
-      relayChildProbeTestHooks.branch = branch;
-      relayChildProbeTestHooks.readProcStat = () => "1 (init) Z 0 1";
-      relayChildProbeTestHooks.runPs = () => ({ status: 0, stdout: "Z\n" });
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "branch", branch));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "readProcStat", () => "1 (init) Z 0 1"));
+      probeHookRestores.push(patchShared(relayChildProbeTestHooks, "runPs", () => ({ status: 0, stdout: "Z\n" })));
       expect([branch, relayChildExitState(1, null, null)]).toEqual([branch, "unknown"]);
     }
   });
