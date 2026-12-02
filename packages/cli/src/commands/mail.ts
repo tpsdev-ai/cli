@@ -1105,7 +1105,7 @@ export async function runMail(args: MailArgs): Promise<void> {
           for (let attempt = 0; attempt < 5; attempt++) {
             const { state, raw } = snapshotRelayPidRecord();
             if (state.kind === "running") {
-              throw new Error(`Mail relay already running (pid=${state.pid}); pid file ${state.path}.`);
+              throw new Error(`Mail relay start refused: pid file ${state.path} names a live process (pid ${state.pid}) whose start token matches the record.`);
             }
             if (state.kind === "abandoned-claim") {
               throw new Error(

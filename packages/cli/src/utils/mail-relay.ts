@@ -102,9 +102,9 @@ export function deliverPendingMail(mailDir: string): number {
 
 export const RELAY_PID_LOCK_TIMEOUT_MS = 5000;
 
-/** A lock acquired after a caller's shared deadline. Callers treat it as a stop
- *  condition, not another attempt failure, so the last real failure can stay
- *  the reported reason. */
+/** The handoff deadline elapsed before the claim update began under the lock.
+ *  Callers treat it as a stop condition, not another attempt failure, so the
+ *  last real failure can stay the reported reason. */
 export class RelayPidLockDeadlineError extends Error {
   constructor(message: string) {
     super(message);
@@ -140,7 +140,7 @@ export function withRelayPidLock<T>(
       relayWriteTestHooks.beforeDeadlineCheck?.(budget.deadline);
       if (Date.now() >= budget.deadline) {
         throw new RelayPidLockDeadlineError(
-          `Mail relay pid record lock ${mailLockPath(root)} was acquired after the handoff deadline; refusing to ${action}.`,
+          `Mail relay pid record lock ${mailLockPath(root)}: the handoff deadline elapsed before the claim update began under the lock; refusing to ${action}.`,
         );
       }
     }
@@ -220,9 +220,10 @@ function tempRecordPath(path: string): string {
   return join(dirname(path), `.relay.pid.tmp.${process.pid}.${randomBytes(6).toString("hex")}`);
 }
 
-/** Create the record at a free path; EEXIST means another claimant won. The
- *  record bytes are complete before the hard link publishes them, and cleanup
- *  of the temporary file is attempted in a finally block. */
+/** Create the record at a free path; EEXIST from the hard link means the
+ *  destination path already exists and no record was replaced. The record
+ *  bytes are complete before the hard link publishes them, and cleanup of the
+ *  temporary file is attempted in a finally block. */
 export function claimRelayPidRecord(path: string, text: string): void {
   const tmp = tempRecordPath(path);
   try {

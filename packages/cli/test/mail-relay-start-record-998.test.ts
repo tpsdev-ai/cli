@@ -185,13 +185,12 @@ function holdRecordLockElsewhere(): string {
   return held;
 }
 
-/** Kill a relay recorded at the path, by that recorded pid. */
+/** SIGKILL the recorded pid only when the record is `running` (its start token
+ *  matches) and the pid is not this process. */
 function stopRecordedRelay(): void {
   try {
     const state = readPidFile(relayPid);
-    if (state.kind === "running" || state.kind === "unverified" || state.kind === "stale") {
-      if (state.pid !== process.pid) killPid(state.pid);
-    }
+    if (state.kind === "running" && state.pid !== process.pid) killPid(state.pid);
   } catch {
     /* no record */
   }
@@ -675,6 +674,8 @@ describe("relay start and the pid record", () => {
 
   test("startup timeout waits for the delayed child to exit before releasing the claim", async () => {
     const observed = join(home, "claim-before-exit");
+    // The child publishes only after the test creates this file; this test does not create it.
+    const publishGate = join(home, "publish-gate");
     let child: ReturnType<typeof spawn> | undefined;
     const restore = patchShared(relayStartTestHooks, "spawn", () => {
       child = spawn(process.execPath, ["--eval", `
@@ -683,10 +684,12 @@ describe("relay start and the pid record", () => {
           writeFileSync(${JSON.stringify(observed)}, String(existsSync(${JSON.stringify(relayPid)})));
           process.exit(0);
         }, 250));
-        setTimeout(async () => {
+        const gate = setInterval(async () => {
+          if (!existsSync(${JSON.stringify(publishGate)})) return;
+          clearInterval(gate);
           const { runRelayDaemon } = await import(${JSON.stringify(RELAY_MODULE)});
           await runRelayDaemon(${JSON.stringify(join(home, ".tps", "mail"))});
-        }, 6000);
+        }, 50);
       `], { env: { ...process.env, HOME: home }, stdio: "ignore" });
       return child;
     });
@@ -724,9 +727,11 @@ describe("relay start and the pid record", () => {
         spawnedAt = Date.now();
         return child;
       };
-      // On the first startup wait, let the real daemon publish, then wake after the 5000 ms startup deadline.
+      // On the first startup wait, let the real daemon publish, then wake at least 5250 ms
+      // after this wait began: past the 5000 ms startup deadline, which is set before it.
       globalThis.setTimeout = (fn, ms, ...rest) => {
         if (child === undefined || ms !== 25) return realSetTimeout(fn, ms, ...rest);
+        const firstWaitAt = Date.now();
         const pid = child.pid;
         child = undefined;
         lock.release();
@@ -735,7 +740,7 @@ describe("relay start and the pid record", () => {
           try { if (JSON.parse(readFileSync(${JSON.stringify(relayPid)}, "utf8")).pid === pid) break; } catch {}
         }
         writeFileSync(${JSON.stringify(evidence)}, JSON.stringify({ pid, spawnedAt, publishedAt: Date.now() }));
-        return realSetTimeout(fn, Math.max(25, spawnedAt + 5250 - Date.now()), ...rest);
+        return realSetTimeout(fn, Math.max(25, firstWaitAt + 5250 - Date.now()), ...rest);
       };
     `);
     const result = await runCliAsync(["mail", "relay", "start"], ["--preload", preload]);
@@ -915,7 +920,7 @@ describe("relay start and the pid record", () => {
       expect(first.stderr).toContain(`child (pid ${childPid}) exit not confirmed; SIGTERM sent.`);
       expect(first.stderr).toContain(`The claim at ${relayPid} still names the starter pid ${claim.pid}.`);
       expect(first.stderr).toContain(`within ${RELAY_PID_LOCK_TIMEOUT_MS} ms (Mail relay pid record lock ${relayPidLockRoot()}`);
-      expect(first.stderr).toContain("was acquired after the handoff deadline; refusing to update the relay start claim.).");
+      expect(first.stderr).toContain(": the handoff deadline elapsed before the claim update began under the lock; refusing to update the relay start claim.).");
       expect(claim.relayClaim).toBe(true);
       expect(claim.pid).not.toBe(childPid);
       expect(pidState(childPid)).toBe("alive");
