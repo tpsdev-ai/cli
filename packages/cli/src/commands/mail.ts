@@ -55,6 +55,7 @@ export function setRelayPidRemoval(fn: RelayPidRemoval): RelayPidRemoval {
 
 export const relayStartTestHooks: {
   spawn?: typeof import("node:child_process").spawn;
+  beforeHandoffClaim?: () => void;
 } = {};
 
 /** True when `kill(pid, 0)` was refused with an error pidState calls alive. */
@@ -849,7 +850,7 @@ export async function runMail(args: MailArgs): Promise<void> {
 
     case "relay": {
       const relayAction = args.agent ?? "status"; // relay start|stop|status
-      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS } = await import("../utils/mail-relay.js");
+      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS, relayChildExitState } = await import("../utils/mail-relay.js");
       const { join } = await import("node:path");
       const { homeDir } = await import("../utils/home.js");
       const mailDir = join(homeDir(), ".tps", "mail");
@@ -1156,21 +1157,41 @@ export async function runMail(args: MailArgs): Promise<void> {
         const changedRecord = (raw: Buffer | null): string => raw === null
           ? `The pid record at ${path} is missing or unreadable; inspect it.`
           : `The pid record at ${path} changed; inspect it before removing it.`;
-        const claimResult = (liveChildPid?: number, budget?: { timeoutMs: number; deadline: number }): string => {
+        // Hoisted so the locked handoff can report a child that exited there.
+        let exited = false;
+        const claimResult = (liveChildPid?: number, budget?: { timeoutMs: number; deadline: number }, childState?: () => import("../utils/mail-relay.js").RelayChildExitState): string => {
+          if (liveChildPid !== undefined) relayStartTestHooks.beforeHandoffClaim?.();
           try {
             return withRelayPidLock("update the relay start claim", () => {
               const current = snapshotPidRecord(path);
-              if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
               if (liveChildPid !== undefined) {
+                // Probe before the changed-record return: an exit must be
+                // reported even when another writer replaced the record. Only
+                // a confirmed exit releases the claim; a probe that cannot
+                // tell is handled as a live child.
+                if (childState?.() === "exited") {
+                  exited = true;
+                  if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
+                  // The child exited between the pre-lock sample and this write.
+                  // Release the starter's claim instead of naming a dead pid.
+                  if (removeRelayPidFile(path) === "removed") {
+                    return `The claim at ${path} was released: the child exited during the handoff.`;
+                  }
+                  return changedRecord(current.raw);
+                }
+                if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
                 // The starter may exit before the child; classify the claim by the child.
                 writeRelayPidRecordAtomically(path, serializeRelayClaimRecord(liveChildPid, processStartToken(liveChildPid)));
                 return `The claim at ${path} names child pid ${liveChildPid}.`;
               }
+              if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
               if (removeRelayPidFile(path) === "removed") return `The claim at ${path} was released.`;
               return changedRecord(current.raw);
             }, budget);
           } catch (error) {
-            if (liveChildPid !== undefined) throw error;
+            const state = exited ? "exited" : childState?.();
+            if (state === "exited") exited = true;
+            if (liveChildPid !== undefined && state !== "exited") throw error;
             const current = snapshotPidRecord(path);
             return pidRecordBytesEqual(current.raw, claimBytes)
               ? `The claim was not released; inspect ${path} and remove it if no relay start or daemon is running.`
@@ -1215,7 +1236,7 @@ export async function runMail(args: MailArgs): Promise<void> {
           break;
         }
         let signalResult = "SIGTERM not sent (child already exited)";
-        let exited = await new Promise<boolean>((resolve) => {
+        exited = await new Promise<boolean>((resolve) => {
           if (daemon.exitCode !== null || daemon.signalCode !== null) {
             resolve(true);
             return;
@@ -1249,7 +1270,7 @@ export async function runMail(args: MailArgs): Promise<void> {
           const remaining = handoffDeadline - Date.now();
           if (handoffError !== undefined && remaining <= 0) break;
           try {
-            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline });
+            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline }, () => relayChildExitState(daemonPid, daemon.exitCode, daemon.signalCode));
           } catch (error) {
             if (error instanceof RelayPidLockDeadlineError) {
               // The deadline, not another handoff failure, stopped the retries;

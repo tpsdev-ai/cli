@@ -130,9 +130,9 @@ describe("every Socket Firewall action step", () => {
     }
 
     expect(violations).toEqual([]);
-    expect(total).toBe(15);
+    expect(total).toBe(16);
     expect(perFile).toEqual({
-      "test.yml": 9,
+      "test.yml": 10,
       "release.yml": 3,
       "smoke.yml": 1,
       "real-flair.yml": 1,
@@ -161,7 +161,7 @@ describe("every Socket Firewall action step", () => {
     }
 
     expect(violations).toEqual([]);
-    expect(total).toBe(15);
+    expect(total).toBe(16);
   });
 
   test("the pre-fetch verifies the pinned binary before it can be used", () => {

@@ -13,6 +13,7 @@ import {
   existsSync,
   fsyncSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -21,6 +22,7 @@ import {
   rmSync,
   writeSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { processStartToken } from "@tpsdev-ai/agent";
@@ -118,6 +120,42 @@ export function relayPidLockRoot(path: string = relayPidPath()): string {
   return `${path}.lock`;
 }
 
+/** Test hook between the absent-root check and its creation, so a test can
+ *  plant a symlink at the root path. */
+export const relayLockRootTestHooks: { beforeCreate?: (root: string) => void } = {};
+
+/** Ensure the relay lock root is a real directory before the lock API walks
+ *  it. A symlink or other non-directory is refused: the shared lock API follows
+ *  a symlink into its target, and every mailbox uses that API, so the refusal
+ *  belongs here, on the relay's own root. */
+function ensureRelayPidLockRoot(root: string): void {
+  let entry: ReturnType<typeof lstatSync>;
+  try {
+    entry = lstatSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    mkdirSync(dirname(root), { recursive: true });
+    relayLockRootTestHooks.beforeCreate?.(root);
+    try {
+      mkdirSync(root);
+      return;
+    } catch (mkErr) {
+      if ((mkErr as NodeJS.ErrnoException).code !== "EEXIST") throw mkErr;
+      entry = lstatSync(root);
+    }
+  }
+  if (entry.isSymbolicLink()) {
+    throw new Error(
+      `Mail relay pid record lock root ${root} is a symbolic link; refusing to use it. Remove the symlink at ${root} and retry.`,
+    );
+  }
+  if (!entry.isDirectory()) {
+    throw new Error(
+      `Mail relay pid record lock root ${root} is not a directory; refusing to use it. Remove ${root} and retry.`,
+    );
+  }
+}
+
 /** Hold the relay pid record lock across a synchronous critical section. A
  *  timeout is a refusal, not a proceed. A caller with a shared budget passes
  *  the remaining time and the deadline; the deadline is re-checked under the
@@ -128,6 +166,7 @@ export function withRelayPidLock<T>(
   budget?: { timeoutMs?: number; deadline?: number },
 ): T {
   const root = relayPidLockRoot();
+  ensureRelayPidLockRoot(root);
   const timeoutMs = budget?.timeoutMs ?? RELAY_PID_LOCK_TIMEOUT_MS;
   const lock = acquireMailLockSync(root, { timeoutMs });
   if (lock === null) {
@@ -152,6 +191,97 @@ export function withRelayPidLock<T>(
 
 export function serializeRelayClaimRecord(pid: number, startToken: string | null): string {
   return `${JSON.stringify({ pid, startToken, relayClaim: true })}\n`;
+}
+
+/** The relay child's exit state. `exited` needs positive evidence; `unknown`
+ *  means the probe could not tell, and is never read as an exit. */
+export type RelayChildExitState = "exited" | "alive" | "unknown";
+
+/** How long the `ps` state read may run before it counts as a failed probe. */
+const RELAY_CHILD_PS_TIMEOUT_MS = 2000;
+
+/** Test seam for the child exit probe; every field is unset in production.
+ *  `branch` forces the /proc or the `ps` state read on any platform;
+ *  `readProcStat` and `runPs` replace those reads so a test can fail them;
+ *  `beforeProbe` runs first in every probe, so a test can record the
+ *  conditions the probe ran under. */
+export const relayChildProbeTestHooks: {
+  beforeProbe?: () => void;
+  branch?: "proc" | "ps";
+  readProcStat?: (path: string) => string;
+  runPs?: (args: string[]) => { status: number | null; stdout: string | null; error?: Error };
+} = {};
+
+/** The relay child's exit state, judged by the ChildProcess fields and by the
+ *  operating system. The lock wait is synchronous, so the fields, which Node
+ *  sets on its event loop, can still be null for a child that has exited; the
+ *  OS probe sees it. `exited` only on an exit field, `kill(pid, 0)` refused
+ *  with ESRCH, or a successful state read showing `Z`; `alive` on a successful
+ *  read showing any other state; `unknown` on any probe failure (`kill`
+ *  refused otherwise, an unreadable or unparsable /proc stat, a `ps` that is
+ *  missing, fails, times out or prints no state). An unreaped child of ours
+ *  cannot have its pid reused, so no start-token comparison is needed. */
+export function relayChildExitState(
+  pid: number,
+  exitCode: number | null,
+  signalCode: NodeJS.Signals | null,
+): RelayChildExitState {
+  relayChildProbeTestHooks.beforeProbe?.();
+  if (exitCode !== null || signalCode !== null) return "exited";
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "exited" : "unknown";
+  }
+  const branch = relayChildProbeTestHooks.branch ?? (process.platform === "linux" ? "proc" : "ps");
+  return branch === "proc" ? procStatExitState(pid) : psExitState(pid);
+}
+
+/** A process state letter: `Z` (zombie) is an exit, any other letter is alive. */
+function exitStateOfLetter(letter: string | undefined): RelayChildExitState {
+  if (letter === undefined || !/^[A-Za-z]$/.test(letter)) return "unknown";
+  return letter === "Z" ? "exited" : "alive";
+}
+
+/** The state in /proc/<pid>/stat (Linux). */
+function procStatExitState(pid: number): RelayChildExitState {
+  let stat: string;
+  try {
+    const path = `/proc/${pid}/stat`;
+    stat = relayChildProbeTestHooks.readProcStat
+      ? relayChildProbeTestHooks.readProcStat(path)
+      : readFileSync(path, "utf-8");
+  } catch {
+    return "unknown";
+  }
+  // The state is the first field after the parenthesised comm; find the last
+  // ')' so a comm containing one does not shift the parse.
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return "unknown";
+  return exitStateOfLetter(/^ ([A-Za-z]) /.exec(stat.slice(close + 1))?.[1]);
+}
+
+/** The state `ps` reports (every platform but Linux). */
+function psExitState(pid: number): RelayChildExitState {
+  const args = ["-o", "stat=", "-p", String(pid)];
+  let probe: { status: number | null; stdout: string | null; error?: Error };
+  try {
+    probe = relayChildProbeTestHooks.runPs
+      ? relayChildProbeTestHooks.runPs(args)
+      : spawnSync("ps", args, {
+          encoding: "utf-8",
+          timeout: RELAY_CHILD_PS_TIMEOUT_MS,
+          stdio: ["ignore", "pipe", "ignore"],
+          env: { ...process.env, LC_ALL: "C" },
+        });
+  } catch {
+    return "unknown";
+  }
+  if (probe.error || probe.status !== 0) return "unknown";
+  // One state word, its letter first (`Ss`, `R+`, `Z`).
+  const state = (probe.stdout ?? "").trim();
+  if (!/^[A-Za-z]\S*$/.test(state)) return "unknown";
+  return exitStateOfLetter(state[0]);
 }
 
 function isRelayClaim(raw: Buffer | null): boolean {
