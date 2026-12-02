@@ -202,8 +202,11 @@ const RELAY_CHILD_PS_TIMEOUT_MS = 2000;
 
 /** Test seam for the child exit probe; every field is unset in production.
  *  `branch` forces the /proc or the `ps` state read on any platform;
- *  `readProcStat` and `runPs` replace those reads so a test can fail them. */
+ *  `readProcStat` and `runPs` replace those reads so a test can fail them;
+ *  `beforeProbe` runs first in every probe, so a test can record the
+ *  conditions the probe ran under. */
 export const relayChildProbeTestHooks: {
+  beforeProbe?: () => void;
   branch?: "proc" | "ps";
   readProcStat?: (path: string) => string;
   runPs?: (args: string[]) => { status: number | null; stdout: string | null; error?: Error };
@@ -223,6 +226,7 @@ export function relayChildExitState(
   exitCode: number | null,
   signalCode: NodeJS.Signals | null,
 ): RelayChildExitState {
+  relayChildProbeTestHooks.beforeProbe?.();
   if (exitCode !== null || signalCode !== null) return "exited";
   try {
     process.kill(pid, 0);

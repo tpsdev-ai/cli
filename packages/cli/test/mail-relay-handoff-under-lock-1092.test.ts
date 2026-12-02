@@ -192,12 +192,15 @@ const LOCK_HELPER = `
   }
 `;
 
-/** Run `relay start` with a real child that is SIGKILLed by a helper holding
- *  the record lock while the start waits for it. */
+/** Run `relay start` with a real child that a helper SIGKILLs while the helper
+ *  holds the record lock: after the start's pre-claim hook sees the helper's lock
+ *  marker and before the start acquires the lock. The child can die before or
+ *  after the start begins waiting for the lock. */
 function runRealChildKilledUnderLock(opts: { forcePsBranch: boolean }): {
   result: ReturnType<typeof runCli>;
   childPid: number;
   outcome: string;
+  probeLog: string;
 } {
   const marker = join(home, "helper-holds-lock");
   const outcomeFile = join(home, "helper-outcome");
@@ -205,15 +208,40 @@ function runRealChildKilledUnderLock(opts: { forcePsBranch: boolean }): {
   const helperFile = join(home, "lock-holder.ts");
   const preload = join(home, "starter-preload.ts");
   const lockRoot = join(home, ".tps", "relay.pid.lock");
+  const probeLog = join(home, "probe-ownership.log");
 
   writeFileSync(helperFile, LOCK_HELPER);
   writeFileSync(preload, `
     import { spawn } from "node:child_process";
-    import { existsSync, writeFileSync } from "node:fs";
+    import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
     import { relayStartTestHooks } from ${JSON.stringify(MAIL_MODULE)};
     import { relayChildProbeTestHooks } from ${JSON.stringify(RELAY_MODULE)};
+    import { mailLockPath } from ${JSON.stringify(LOCK_MODULE)};
 
     ${opts.forcePsBranch ? `relayChildProbeTestHooks.branch = "ps";` : ""}
+    const probeLog = ${JSON.stringify(probeLog)};
+    const ownerPath = join(mailLockPath(${JSON.stringify(lockRoot)}), "owner.json");
+    relayChildProbeTestHooks.beforeProbe = () => {
+      let line;
+      try {
+        const raw = readFileSync(ownerPath, "utf-8");
+        let owner;
+        try {
+          owner = JSON.parse(raw);
+        } catch {
+          line = "not-owned: unparsable " + JSON.stringify(raw);
+        }
+        if (line === undefined) {
+          line = owner !== null && typeof owner === "object" && owner.pid === process.pid
+            ? "owned"
+            : "not-owned: " + raw.trim();
+        }
+      } catch (error) {
+        line = "not-owned: " + (error && error.code ? error.code : String(error));
+      }
+      appendFileSync(probeLog, line + "\\n");
+    };
     let child = null;
     relayStartTestHooks.spawn = () => {
       child = spawn(process.execPath, ["-e", ${JSON.stringify(LIVE_CHILD_SCRIPT)}], {
@@ -246,7 +274,19 @@ function runRealChildKilledUnderLock(opts: { forcePsBranch: boolean }): {
   const result = runCli(["mail", "relay", "start"], ["--preload", preload]);
   const childPid = Number(readFileSync(pidFile, "utf8"));
   const outcome = existsSync(outcomeFile) ? readFileSync(outcomeFile, "utf8").trim() : "no outcome written";
-  return { result, childPid, outcome };
+  return { result, childPid, outcome, probeLog };
+}
+
+/** Fail unless every probe the child exit check ran saw this start owning the
+ *  record lock. */
+function requireEveryProbeOwned(probeLog: string): void {
+  const lines = readFileSync(probeLog, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) throw new Error("the child exit probe recorded no ownership lines");
+  if (lines.some((line) => line !== "owned")) {
+    throw new Error(`the child exit probe ran without this start owning the record lock; probe lines: ${JSON.stringify(lines)}`);
+  }
 }
 
 /** Fail with the helper's own words unless it confirmed an accepted exit. */
@@ -377,10 +417,11 @@ describe("relay handoff under the record lock (cli#1092)", () => {
   );
 
   test(
-    "a real child killed while the start waits for the record lock is reported exited under the lock",
+    "a real child killed while a helper holds the record lock is reported exited under the lock",
     () => {
-      const { result, childPid, outcome } = runRealChildKilledUnderLock({ forcePsBranch: false });
+      const { result, childPid, outcome, probeLog } = runRealChildKilledUnderLock({ forcePsBranch: false });
 
+      requireEveryProbeOwned(probeLog);
       requireHelperOutcome(outcome, ["zombie", "gone"]);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(`child (pid ${childPid}) exited;`);
@@ -394,10 +435,12 @@ describe("relay handoff under the record lock (cli#1092)", () => {
   test(
     "the ps probe reads a real zombie child as exited on any platform",
     () => {
-      const { result, childPid, outcome } = runRealChildKilledUnderLock({ forcePsBranch: true });
+      const { result, childPid, outcome, probeLog } = runRealChildKilledUnderLock({ forcePsBranch: true });
 
-      // The start cannot reap its child while it waits for the lock, so the
-      // helper must see the zombie; the real ps binary then reads that state.
+      requireEveryProbeOwned(probeLog);
+      // The start's pre-claim wait and its lock wait are synchronous, so it cannot
+      // reap its child before it holds the lock: the helper must see the zombie,
+      // and the real ps binary then reads that state.
       requireHelperOutcome(outcome, ["zombie"]);
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(`child (pid ${childPid}) exited;`);
