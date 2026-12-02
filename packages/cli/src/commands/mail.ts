@@ -850,7 +850,7 @@ export async function runMail(args: MailArgs): Promise<void> {
 
     case "relay": {
       const relayAction = args.agent ?? "status"; // relay start|stop|status
-      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS } = await import("../utils/mail-relay.js");
+      const { readRelayPidFile, describeRelayClaim, relayPidPath, runRelayDaemon, snapshotRelayPidRecord, serializeRelayClaimRecord, claimRelayPidRecord, writeRelayPidRecordAtomically, withRelayPidLock, RelayPidLockDeadlineError, classifyRelayPidSnapshot, RELAY_PID_LOCK_TIMEOUT_MS, relayChildHasExited } = await import("../utils/mail-relay.js");
       const { join } = await import("node:path");
       const { homeDir } = await import("../utils/home.js");
       const mailDir = join(homeDir(), ".tps", "mail");
@@ -1164,21 +1164,25 @@ export async function runMail(args: MailArgs): Promise<void> {
           try {
             return withRelayPidLock("update the relay start claim", () => {
               const current = snapshotPidRecord(path);
-              if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
               if (liveChildPid !== undefined) {
+                // Probe before the changed-record return: an exit must be
+                // reported even when another writer replaced the record.
                 if (childExited?.()) {
+                  exited = true;
+                  if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
                   // The child exited between the pre-lock sample and this write.
                   // Release the starter's claim instead of naming a dead pid.
-                  exited = true;
                   if (removeRelayPidFile(path) === "removed") {
                     return `The claim at ${path} was released: the child exited during the handoff.`;
                   }
                   return changedRecord(current.raw);
                 }
+                if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
                 // The starter may exit before the child; classify the claim by the child.
                 writeRelayPidRecordAtomically(path, serializeRelayClaimRecord(liveChildPid, processStartToken(liveChildPid)));
                 return `The claim at ${path} names child pid ${liveChildPid}.`;
               }
+              if (!pidRecordBytesEqual(current.raw, claimBytes)) return changedRecord(current.raw);
               if (removeRelayPidFile(path) === "removed") return `The claim at ${path} was released.`;
               return changedRecord(current.raw);
             }, budget);
@@ -1263,7 +1267,7 @@ export async function runMail(args: MailArgs): Promise<void> {
           const remaining = handoffDeadline - Date.now();
           if (handoffError !== undefined && remaining <= 0) break;
           try {
-            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline }, () => daemon.exitCode !== null || daemon.signalCode !== null);
+            result = claimResult(daemonPid, { timeoutMs: Math.max(0, remaining), deadline: handoffDeadline }, () => relayChildHasExited(daemonPid, daemon.exitCode, daemon.signalCode));
           } catch (error) {
             if (error instanceof RelayPidLockDeadlineError) {
               // The deadline, not another handoff failure, stopped the retries;

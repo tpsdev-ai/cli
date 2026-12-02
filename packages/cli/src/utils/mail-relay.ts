@@ -22,6 +22,7 @@ import {
   rmSync,
   writeSync,
 } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import { processStartToken } from "@tpsdev-ai/agent";
@@ -119,6 +120,10 @@ export function relayPidLockRoot(path: string = relayPidPath()): string {
   return `${path}.lock`;
 }
 
+/** Test hook between the absent-root check and its creation, so a test can
+ *  plant a symlink at the root path. */
+export const relayLockRootTestHooks: { beforeCreate?: (root: string) => void } = {};
+
 /** Ensure the relay lock root is a real directory before the lock API walks
  *  it. A symlink or other non-directory is refused: the shared lock API follows
  *  a symlink into its target, and every mailbox uses that API, so the refusal
@@ -130,6 +135,7 @@ function ensureRelayPidLockRoot(root: string): void {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     mkdirSync(dirname(root), { recursive: true });
+    relayLockRootTestHooks.beforeCreate?.(root);
     try {
       mkdirSync(root);
       return;
@@ -185,6 +191,46 @@ export function withRelayPidLock<T>(
 
 export function serializeRelayClaimRecord(pid: number, startToken: string | null): string {
   return `${JSON.stringify({ pid, startToken, relayClaim: true })}\n`;
+}
+
+/** True when the child has exited, judged by the ChildProcess fields or by the
+ *  operating system. The lock wait is synchronous, so the fields, which Node
+ *  sets on its event loop, can still be null for a child that has exited; the
+ *  OS probe sees it. An unreaped child of ours cannot have its pid reused, so
+ *  no start-token comparison is needed. */
+export function relayChildHasExited(
+  pid: number,
+  exitCode: number | null,
+  signalCode: NodeJS.Signals | null,
+): boolean {
+  if (exitCode !== null || signalCode !== null) return true;
+  return osProcessHasExited(pid);
+}
+
+/** True when the pid is gone or a zombie. Linux reads the state in
+ *  /proc/<pid>/stat; elsewhere `ps` reports the same state. */
+function osProcessHasExited(pid: number): boolean {
+  if (process.platform === "linux") {
+    let stat: string;
+    try {
+      stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+      throw error;
+    }
+    // The state is the first field after the parenthesised comm; find the last
+    // ')' so a comm containing one does not shift the parse.
+    const close = stat.lastIndexOf(")");
+    return close >= 0 && stat.slice(close + 2, close + 3) === "Z";
+  }
+  const probe = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+    encoding: "utf-8",
+    env: { ...process.env, LC_ALL: "C" },
+  });
+  if (probe.error) throw probe.error;
+  if (probe.status !== 0) return true;
+  const state = (probe.stdout ?? "").trim();
+  return state === "" || state.startsWith("Z");
 }
 
 function isRelayClaim(raw: Buffer | null): boolean {
