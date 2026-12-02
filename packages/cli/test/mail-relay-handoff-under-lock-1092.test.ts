@@ -193,8 +193,8 @@ const LOCK_HELPER = `
 `;
 
 /** Run `relay start` with a real child that a helper SIGKILLs while the helper
- *  holds the record lock: after the start's pre-claim hook sees the helper's lock
- *  marker and before the start acquires the lock. The child can die before or
+ *  holds the record lock: after the helper writes its lock marker and before the
+ *  start acquires the lock. The child can die before or
  *  after the start begins waiting for the lock. */
 function runRealChildKilledUnderLock(opts: { forcePsBranch: boolean }): {
   result: ReturnType<typeof runCli>;
