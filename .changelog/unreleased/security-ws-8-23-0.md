@@ -1,0 +1,1 @@
+- **The workspace lockfile resolves `ws` to 8.23.0, the first 8.x release patched for GHSA-37g9-w4hg-h9qr.**
