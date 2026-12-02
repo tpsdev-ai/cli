@@ -1159,7 +1159,7 @@ describe("relay and bridge commands exit non-zero on a refusal", () => {
   );
 
   test(
-    "relay start refuses a verified running relay with exit 1",
+    "relay start refuses a record naming a live process with a matching start token, with exit 1",
     () => {
       const child = spawnChild();
       const token = processStartToken(child.pid);
@@ -1172,7 +1172,10 @@ describe("relay and bridge commands exit non-zero on a refusal", () => {
       });
 
       expect(result.status).toBe(1);
-      expect(result.stderr).toMatch(/already running/);
+      expect(result.stderr).toContain(
+        `Mail relay start refused: pid file ${relayPid} names a live process (pid ${child.pid}) whose start token matches the record.`,
+      );
+      expect(result.stderr).not.toMatch(/already running/);
       expect(existsSync(relayPid)).toBe(true);
       expect(pidState(child.pid)).toBe("alive");
     },
