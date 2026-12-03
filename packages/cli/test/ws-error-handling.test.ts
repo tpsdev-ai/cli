@@ -1,75 +1,135 @@
 /**
- * Tests for WS error handling in WsNoiseChannel (#245).
+ * WsNoiseChannel post-connection error handling (#245, #1118).
  *
- * Verifies that post-connection WS errors are caught and handled gracefully
- * instead of propagating as unhandled process events.
+ * The channel is built over a real WebSocket pair: a real HTTP server and
+ * WebSocketServer accept a real `ws` client, and the accepted socket is handed
+ * to WsNoiseChannel exactly as WsNoiseTransport does. The socket then receives
+ * a real `error` event, so the assertions exercise the channel's own handler
+ * rather than listeners attached by the test.
+ *
+ * WsNoiseChannel is exported by the transport (src/utils/ws-noise-transport.ts),
+ * so these tests can construct it directly over that socket.
  */
-import { describe, it, expect } from "bun:test";
-import { EventEmitter } from "node:events";
+import { afterEach, describe, expect, it } from "bun:test";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocketServer, WebSocket } from "ws";
+import { WsNoiseChannel } from "../src/utils/ws-noise-transport.js";
 
-// Minimal stub that mimics the WebSocket interface used by WsNoiseChannel.
-function makeWsStub() {
-  const emitter = new EventEmitter();
-  const sent: Buffer[] = [];
+interface ChannelPair {
+  channel: WsNoiseChannel;
+  serverSocket: WebSocket;
+  client: WebSocket;
+}
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) await cleanups.pop()!();
+});
+
+function closeServer(server: Server, wss: WebSocketServer): Promise<void> {
+  return new Promise((resolve) => {
+    wss.close(() => {
+      server.close(() => resolve());
+    });
+  });
+}
+
+async function makeChannel(): Promise<ChannelPair> {
+  const httpServer = createServer();
+  const wss = new WebSocketServer({ server: httpServer });
+  const accepted = new Promise<WebSocket>((resolve, reject) => {
+    wss.once("connection", resolve);
+    wss.once("error", reject);
+    httpServer.once("error", reject);
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = httpServer.address() as AddressInfo;
+
+  const client = new WebSocket(`ws://127.0.0.1:${port}`);
+  await new Promise<void>((resolve, reject) => {
+    client.once("open", () => resolve());
+    client.once("error", reject);
+  });
+  const serverSocket = await accepted;
+
+  cleanups.push(async () => {
+    client.terminate();
+    serverSocket.terminate();
+    await closeServer(httpServer, wss);
+  });
+
   return {
-    emitter,
-    on: emitter.on.bind(emitter),
-    once: emitter.once.bind(emitter),
-    off: emitter.off.bind(emitter),
-    send: (_data: unknown, cb?: (err?: Error) => void) => { cb?.(); },
-    close: (_code?: number, _reason?: string) => { emitter.emit("close", _code, _reason); },
-    readyState: 1, // OPEN
-    sent,
-    emit: emitter.emit.bind(emitter),
+    channel: new WsNoiseChannel(serverSocket, {} as never, {} as never, "peer-fp"),
+    serverSocket,
+    client,
   };
 }
 
-describe("WsNoiseChannel error handling (fix #245)", () => {
-  it("does not throw on WS error event after connection", async () => {
-    // Simulate what happens when a WS ErrorEvent fires post-connection.
-    // Before fix: no 'error' handler → Node default throws → process crash.
-    // After fix: error is caught and channel closes cleanly.
-    const ws = makeWsStub();
+function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${what} within ${ms}ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
-    // Attach an error listener to the stub (simulating what WsNoiseChannel does).
-    let errorHandled = false;
-    ws.on("error", (_err: Error) => {
-      errorHandled = true;
-    });
+describe("WsNoiseChannel error handling", () => {
+  it("does not throw on a socket error and reports the channel dead", async () => {
+    const { channel, serverSocket } = await makeChannel();
+    expect(channel.isAlive()).toBe(true);
 
-    // This should NOT throw an unhandled error.
-    expect(() => {
-      ws.emit("error", new Error("connection reset"));
-    }).not.toThrow();
+    expect(() => serverSocket.emit("error", new Error("connection reset"))).not.toThrow();
 
-    expect(errorHandled).toBe(true);
+    expect(channel.isAlive()).toBe(false);
   });
 
-  it("error handler fires before close event propagates", () => {
-    const ws = makeWsStub();
-    const events: string[] = [];
-
-    ws.on("error", () => events.push("error"));
-    ws.on("close", () => events.push("close"));
-
-    ws.emit("error", new Error("socket hang up"));
-    ws.emit("close", 1011, "socket error");
-
-    expect(events).toEqual(["error", "close"]);
-  });
-
-  it("isAlive returns false after error-triggered close", () => {
-    // After a WS error, the channel marks itself as not alive so the
-    // reconnect loop in connectAndKeepAlive exits cleanly.
-    const ws = makeWsStub();
-    let alive = true;
-
-    ws.on("error", () => {
-      alive = false;
-      try { ws.close(1011, "socket error"); } catch {}
+  it("closes the socket once with 1011 and emits close once", async () => {
+    const { channel, serverSocket, client } = await makeChannel();
+    let closeEvents = 0;
+    channel.onClose(() => {
+      closeEvents += 1;
     });
 
-    ws.emit("error", new Error("ECONNRESET"));
-    expect(alive).toBe(false);
+    const closeCalls: Array<number | undefined> = [];
+    const originalClose = serverSocket.close;
+    serverSocket.close = ((code?: number, reason?: string) => {
+      closeCalls.push(code);
+      return originalClose.call(serverSocket, code, reason);
+    }) as typeof serverSocket.close;
+
+    try {
+      const serverClosed = new Promise<number>((resolve) => {
+        serverSocket.once("close", (code) => resolve(code));
+      });
+      const clientClosed = new Promise<number>((resolve) => {
+        client.once("close", (code) => resolve(code));
+      });
+
+      expect(() => {
+        serverSocket.emit("error", new Error("connection reset"));
+        serverSocket.emit("error", new Error("connection reset again"));
+      }).not.toThrow();
+      expect(channel.isAlive()).toBe(false);
+
+      const serverCode = await withTimeout(serverClosed, 2_000, "server socket close");
+      const clientCode = await withTimeout(clientClosed, 2_000, "client socket close");
+
+      expect(closeCalls).toEqual([1011]);
+      expect(clientCode).toBe(1011);
+      expect(serverCode).toBe(1011);
+      expect(closeEvents).toBe(1);
+    } finally {
+      serverSocket.close = originalClose;
+    }
   });
 });
