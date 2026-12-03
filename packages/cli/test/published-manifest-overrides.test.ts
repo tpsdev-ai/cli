@@ -36,10 +36,17 @@ interface RootManifest {
   overrides?: Record<string, string>;
 }
 
-/** The lowest version a range can resolve to. Handles the shapes this repo uses
- *  (`8.23.0`, `^8.19.0`, `~1.12.0`); returns null for anything outside them. */
-function minimumOf(range: string): Version | null {
-  const match = /^\s*[<>=^~]*\s*v?(\d+)\.(\d+)\.(\d+)/.exec(range);
+interface ManifestEntry {
+  path: string;
+  manifest: Manifest;
+}
+
+/** The floor of a lower-bounded release range this repo understands: an exact
+ *  `X.Y.Z`, `=X.Y.Z`, `>=X.Y.Z`, `^X.Y.Z` or `~X.Y.Z`, with an optional `v`
+ *  and surrounding whitespace. Returns null for any other shape. */
+function minimumOf(range: unknown): Version | null {
+  if (typeof range !== "string") return null;
+  const match = /^\s*(?:>=|=|\^|~)?\s*v?(\d+)\.(\d+)\.(\d+)\s*$/.exec(range);
   if (!match) return null;
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
@@ -51,6 +58,85 @@ function isBelow(a: Version, b: Version): boolean {
   return false;
 }
 
+/** Offenders for declared ranges a reader cannot compare, or that resolve
+ *  below the root override. Unreadable ranges and overrides are offenders, not
+ *  skips. */
+function overrideOffenders(
+  manifests: ReadonlyArray<ManifestEntry>,
+  overrides: Record<string, unknown>,
+): string[] {
+  const offenders: string[] = [];
+  for (const { path, manifest } of manifests) {
+    const name = manifest.name ? `${path} (${manifest.name})` : path;
+    for (const section of DEPENDENCY_SECTIONS) {
+      for (const [dependency, declared] of Object.entries(manifest[section] ?? {})) {
+        const override = overrides[dependency];
+        if (override === undefined) continue;
+        const overrideMinimum = minimumOf(override);
+        if (overrideMinimum === null) {
+          offenders.push(
+            `${dependency} root override ${JSON.stringify(override)} has no comparable minimum`,
+          );
+          continue;
+        }
+        const declaredMinimum = minimumOf(declared);
+        if (declaredMinimum === null) {
+          offenders.push(
+            `${name}: ${dependency} range ${JSON.stringify(declared)} has no comparable minimum`,
+          );
+        } else if (isBelow(declaredMinimum, overrideMinimum)) {
+          offenders.push(
+            `${name}: ${dependency} ${declared} allows a version below the root override ${override}`,
+          );
+        }
+      }
+    }
+  }
+  return offenders;
+}
+
+function manifestWith(dependency: string, range: unknown): ManifestEntry {
+  return {
+    path: "packages/package-a/package.json",
+    manifest: { name: "package-a", dependencies: { [dependency]: range as string } },
+  };
+}
+
+describe("overrideOffenders helper (#1118)", () => {
+  const override = { "dep-a": "8.23.0" };
+
+  for (const range of [
+    "^8.19.0",
+    "<8.23.0",
+    "<=8.23.0",
+    "^8.23.0 || ^8.19.0",
+    "8.23.0-alpha.1",
+    "*",
+  ]) {
+    test(`flags manifest range ${range}`, () => {
+      expect(overrideOffenders([manifestWith("dep-a", range)], override)).toHaveLength(1);
+    });
+  }
+
+  for (const range of ["^8.23.0", "8.23.0", ">=8.23.0", "v8.23.0"]) {
+    test(`accepts manifest range ${range}`, () => {
+      expect(overrideOffenders([manifestWith("dep-a", range)], override)).toEqual([]);
+    });
+  }
+
+  test("flags a root override with no comparable minimum", () => {
+    const offenders = overrideOffenders([manifestWith("dep-a", "^8.23.0")], { "dep-a": "^8" });
+    expect(offenders).toHaveLength(1);
+    expect(offenders[0]).toContain("root override");
+  });
+
+  test("flags a non-string root override", () => {
+    const offenders = overrideOffenders([manifestWith("dep-a", "^8.23.0")], { "dep-a": 8 });
+    expect(offenders).toHaveLength(1);
+    expect(offenders[0]).toContain("root override");
+  });
+});
+
 describe("published workspace manifests (#1118)", () => {
   test("every declared minimum satisfies the root override", () => {
     const root = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as RootManifest;
@@ -59,29 +145,15 @@ describe("published workspace manifests (#1118)", () => {
       .filter((entry) => entry.isDirectory())
       .map((entry) => join(PACKAGES_DIR, entry.name, "package.json"))
       .filter((path) => existsSync(path))
-      .map((path) => ({ path, manifest: JSON.parse(readFileSync(path, "utf8")) as Manifest }))
+      .map(
+        (path): ManifestEntry => ({
+          path: relative(REPO_ROOT, path),
+          manifest: JSON.parse(readFileSync(path, "utf8")) as Manifest,
+        }),
+      )
       .filter(({ manifest }) => manifest.private !== true);
 
-    const offenders: string[] = [];
-    for (const { path, manifest } of manifests) {
-      const manifestPath = relative(REPO_ROOT, path);
-      const name = manifest.name ? `${manifestPath} (${manifest.name})` : manifestPath;
-      for (const section of DEPENDENCY_SECTIONS) {
-        for (const [dependency, declared] of Object.entries(manifest[section] ?? {})) {
-          const override = overrides[dependency];
-          if (override === undefined) continue;
-          const overrideMinimum = minimumOf(override);
-          if (overrideMinimum === null) continue;
-          const declaredMinimum = minimumOf(declared);
-          if (declaredMinimum === null) {
-            offenders.push(`${name}: ${dependency} ${declared} has no comparable minimum (root override ${override})`);
-          } else if (isBelow(declaredMinimum, overrideMinimum)) {
-            offenders.push(`${name}: ${dependency} ${declared} allows a version below the root override ${override}`);
-          }
-        }
-      }
-    }
-
-    expect(offenders).toEqual([]);
+    expect(manifests.length).toBeGreaterThan(0);
+    expect(overrideOffenders(manifests, overrides)).toEqual([]);
   });
 });
