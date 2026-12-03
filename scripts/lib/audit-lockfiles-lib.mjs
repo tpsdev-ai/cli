@@ -16,7 +16,7 @@ import { SEMVER_RE } from "./check-dep-ages-collect.mjs";
 const GHSA_RE = /GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/;
 const LOCAL_VERSION_RE = /^(?:workspace|file|link):/;
 
-/* The npm range grammar: one or more comparator atoms, or a hyphen range. */
+/* The range grammar: comparator atoms over complete strict-semver versions, or a hyphen range. */
 const RANGE_NUM = "(?:0|[1-9]\\d*)";
 const RANGE_XR = `(?:${RANGE_NUM}|x|X|\\*)`;
 const RANGE_PRE = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
@@ -27,12 +27,24 @@ const RANGE_HYPHEN = `${RANGE_PARTIAL}\\s+-\\s+${RANGE_PARTIAL}`;
 const RANGE_ATOM = `(?:${RANGE_HYPHEN}|\\^\\s*${RANGE_PARTIAL}|~\\s*${RANGE_PARTIAL}|${RANGE_OP}?\\s*${RANGE_PARTIAL})`;
 const RANGE_SET = new RegExp(`^\\s*${RANGE_ATOM}(?:\\s+${RANGE_ATOM})*\\s*$`);
 
+const RANGE_OPERATOR_ONLY = /^(?:<=|>=|<|>|=|\^|~)$/;
+
+/** Every comparator's version must be complete strict semver, not a loose partial. */
+function comparatorsAreStrict(part) {
+  for (const token of part.trim().split(/\s+/)) {
+    if (token === "-" || RANGE_OPERATOR_ONLY.test(token)) continue;
+    const version = token.replace(/^(?:<=|>=|<|>|=|\^|~)/, "");
+    if (version === "" || !SEMVER_RE.test(version)) return false;
+  }
+  return true;
+}
+
 /** Whether a string is a syntactically valid npm semver range. */
 export function isValidRange(range) {
   if (typeof range !== "string") return false;
   const text = range.trim();
   if (text === "") return false;
-  return text.split("||").every((part) => RANGE_SET.test(part));
+  return text.split("||").every((part) => RANGE_SET.test(part) && comparatorsAreStrict(part));
 }
 
 /** The GHSA id in a string containing a GHSA-formatted ID, or null when it carries none. */
@@ -44,6 +56,7 @@ export function ghsaFromUrl(url) {
 
 /** Whether a locked version satisfies an advisory range; an unreadable range is not a match. */
 export function satisfies(version, range) {
+  if (!isValidRange(range)) return false;
   try {
     return Bun.semver.satisfies(version, range);
   } catch {
@@ -325,6 +338,10 @@ export function evaluateNpmReport({ lock, report, lockfile, packageCount }) {
       }
       if (typeof via.range !== "string" || via.range.trim() === "") {
         problems.push(`entry ${name} via has no range`);
+        continue;
+      }
+      if (!isValidRange(via.range)) {
+        problems.push(`entry ${name} via has an unreadable range: ${via.range}`);
         continue;
       }
       let matched = false;

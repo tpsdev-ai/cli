@@ -213,13 +213,13 @@ function startRegistry() {
   return {
     registry: `http://127.0.0.1:${server.port}`,
     requests,
-    set(name, ghsa, range) {
+    set(name, ghsa, range, severity = "high") {
       advisories.set(name, [
         {
           id: 1,
           url: `https://github.com/advisories/${ghsa}`,
           title: `${name} test advisory`,
-          severity: "high",
+          severity,
           vulnerable_versions: range,
           cwe: [],
           cvss: { score: 0, vectorString: "" },
@@ -362,6 +362,15 @@ describe("the gate on a bun.lock", () => {
     expect(result.output).toContain("GHSA-37g9-w4hg-h9qr");
   }, T);
 
+  it("exits 1 for an uncovered low-severity advisory", async () => {
+    REGISTRY.clear();
+    REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0", "low");
+    const root = bunFixture("bun-low-severity", { dependencies: { ws: "8.21.3" } });
+    const result = await runGate(root);
+    expect(result.exit, result.output).toBe(1);
+    expect(result.output).toContain("ws@8.21.3");
+  }, T);
+
   it("audits a nested bun.lock from a copy, not as the workspace root", async () => {
     REGISTRY.clear();
     REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0");
@@ -458,6 +467,20 @@ describe("the gate on a bun.lock", () => {
     expect(result.output).toContain("unreadable range");
   }, T);
 
+  it("refuses an advisory range with a loose prerelease version", async () => {
+    const root = bunFixture("bun-loose-prerelease-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: ">=1.2.3-01",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
   it("refuses a record whose version is not strict semver", async () => {
     const root = caseRoot("bun-invalid-version");
     write(root, "plugins/x/package.json", `${JSON.stringify(packageJson({ x: "1.2.3" }), null, 2)}\n`);
@@ -512,9 +535,15 @@ describe("the gate on a bun.lock", () => {
     expect(result.output).not.toContain("unused");
   }, T);
 
-  it("the package-script command line reaches the scan under Bun's script environment", async () => {
+  it("runs the package's audit script through Bun and scans the tracked lockfile", async () => {
     REGISTRY.clear();
-    const root = bunFixture("package-script", { dependencies: { ws: "8.23.0" } });
+    const root = bunFixture("package-script-real", { dependencies: { ws: "8.23.0" } });
+    const repoPackage = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
+    writeJson(root, "package.json", {
+      name: "fixture",
+      version: "1.0.0",
+      scripts: { audit: repoPackage.scripts.audit },
+    });
     for (const path of [
       "scripts/audit-lockfiles.mjs",
       "scripts/lib/audit-lockfiles-lib.mjs",
@@ -522,19 +551,13 @@ describe("the gate on a bun.lock", () => {
     ]) {
       write(root, path, readFileSync(join(REPO, path), "utf8"));
     }
-    const script = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")).scripts.audit;
-    const args = script.replace(/^bun\s+/, "").split(/\s+/);
-    expect(args).toEqual(["scripts/audit-lockfiles.mjs"]);
-    const proc = Bun.spawn([BUN, ...args], {
+    const proc = Bun.spawn([BUN, "run", "audit"], {
       cwd: root,
       env: {
         PATH: process.env.PATH ?? "",
         HOME: process.env.HOME ?? root,
         TMPDIR: process.env.TMPDIR ?? tmpdir(),
-        TPS_AUDIT_ROOT: root,
         TPS_AUDIT_REGISTRY: REGISTRY.registry,
-        npm_config_local_prefix: root,
-        npm_config_user_agent: "bun/1.3.10 npm/? node/v22.0.0 linux x64",
       },
       stdout: "pipe",
       stderr: "pipe",
@@ -800,7 +823,24 @@ describe("the gate on a package-lock.json", () => {
 });
 
 describe("nested, untracked and unknown lockfiles", () => {
-  it.each(["yarn.lock", "pnpm-lock.yaml", "bun.lockb", "npm-shrinkwrap.json"])(
+  it.each([
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "npm-shrinkwrap.json",
+    "deno.lock",
+    "custom.lock",
+    "custom.lockb",
+    "lock.json",
+    "lock.yaml",
+    "lock.yml",
+    "custom-lock.json",
+    "custom-lock.yaml",
+    "custom-lock.yml",
+    "custom.lock.json",
+    "custom.lock.yaml",
+    "custom.lock.yml",
+  ])(
     "refuses a tracked %s by name",
     async (name) => {
       const root = caseRoot(`unknown-lock-${name.replace(/\W/g, "")}`);
@@ -954,6 +994,13 @@ describe("unrecognized engine reports are refused", () => {
     const result = await runWithNpmReport(root, npmReport({ via: [directVia({ range: "^9.0.0" })] }));
     expect(result.exit, result.output).toBe(2);
     expect(result.output).toContain("matches no node");
+  }, T);
+
+  it("refuses a via range that is not a valid range", async () => {
+    const root = npmFixture("npm-bad-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithNpmReport(root, npmReport({ via: [directVia({ range: "not-a-range" })] }));
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
   }, T);
 
   it("refuses a coverage total that disagrees with the lock", async () => {
