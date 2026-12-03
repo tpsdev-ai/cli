@@ -4,9 +4,9 @@
  *
  * The root `overrides` only apply inside this workspace; they are not
  * published. A consumer installing the CLI into a project that already holds
- * an older copy of a shared dependency keeps that copy, and the CLI's own
- * range decides whether the older copy satisfies it. A minimum below the
- * override lets the vulnerable release through.
+ * an older copy of a shared dependency may reuse that copy if the CLI's
+ * declared range allows it. A minimum below the override lets the vulnerable
+ * release through.
  */
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
