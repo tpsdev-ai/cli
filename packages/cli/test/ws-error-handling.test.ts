@@ -11,7 +11,7 @@
  * so these tests can construct it directly over that socket.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { createServer, type Server } from "node:http";
+import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, WebSocket } from "ws";
 import { WsNoiseChannel } from "../src/utils/ws-noise-transport.js";
@@ -28,11 +28,22 @@ afterEach(async () => {
   while (cleanups.length > 0) await cleanups.pop()!();
 });
 
-function closeServer(server: Server, wss: WebSocketServer): Promise<void> {
-  return new Promise((resolve) => {
-    wss.close(() => {
-      server.close(() => resolve());
-    });
+const CLOSE_TIMEOUT_MS = 1_000;
+
+/** Run one close call and wait for its callback, but never longer than the
+ *  bound: an upgraded socket can keep close's callback from ever firing. */
+async function closeWithin(start: (done: () => void) => void): Promise<void> {
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, CLOSE_TIMEOUT_MS);
+    timer.unref?.();
+    start(finish);
   });
 }
 
@@ -47,23 +58,34 @@ async function makeChannel(): Promise<ChannelPair> {
   await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
   const { port } = httpServer.address() as AddressInfo;
 
-  const client = new WebSocket(`ws://127.0.0.1:${port}`);
-  await new Promise<void>((resolve, reject) => {
-    client.once("open", () => resolve());
-    client.once("error", reject);
-  });
-  const serverSocket = await accepted;
+  let client: WebSocket | undefined;
+  let serverSocket: WebSocket | undefined;
 
+  // Registered before the handshake so a failed connect cannot leave the
+  // listener open.
   cleanups.push(async () => {
-    client.terminate();
-    serverSocket.terminate();
-    await closeServer(httpServer, wss);
+    for (const socket of wss.clients) socket.terminate();
+    client?.terminate();
+    serverSocket?.terminate();
+    httpServer.closeAllConnections?.();
+    await Promise.all([
+      closeWithin((done) => wss.close(done)),
+      closeWithin((done) => httpServer.close(done)),
+    ]);
   });
+
+  const opened = new WebSocket(`ws://127.0.0.1:${port}`);
+  client = opened;
+  await new Promise<void>((resolve, reject) => {
+    opened.once("open", () => resolve());
+    opened.once("error", reject);
+  });
+  serverSocket = await accepted;
 
   return {
     channel: new WsNoiseChannel(serverSocket, {} as never, {} as never, "peer-fp"),
     serverSocket,
-    client,
+    client: opened,
   };
 }
 
