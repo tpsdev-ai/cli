@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { acquireMailLockSync, pidState, processStartToken, type MailLock } from "@tpsdev-ai/agent";
-import { readPidFile, removePidFile } from "../src/utils/pid-file.js";
+import { parsePidFile, readPidFile, removePidFile, snapshotPidRecord } from "../src/utils/pid-file.js";
 import {
   RELAY_PID_LOCK_TIMEOUT_MS,
   claimRelayPidRecord,
@@ -185,12 +185,16 @@ function holdRecordLockElsewhere(): string {
   return held;
 }
 
-/** SIGKILL the recorded pid only when the record is `running` (its start token
- *  matches) and the pid is not this process. */
+/** SIGKILL the recorded pid only when the record's start token still matches
+ *  that process's live token, and the pid is not this process. A null or
+ *  unreadable live token is a skip, never a signal. */
 function stopRecordedRelay(): void {
   try {
-    const state = readPidFile(relayPid);
-    if (state.kind === "running" && state.pid !== process.pid) killPid(state.pid);
+    const snapshot = snapshotPidRecord(relayPid);
+    const state = snapshot.raw === null ? null : parsePidFile(snapshot.raw.toString("utf-8"));
+    if (state?.kind !== "record" || state.startToken === null || state.pid === process.pid) return;
+    const liveToken = processStartToken(state.pid);
+    if (liveToken !== null && liveToken === state.startToken) killPid(state.pid);
   } catch {
     /* no record */
   }
@@ -1170,5 +1174,22 @@ describe("relay start and the pid record", () => {
       expect(readFileSync(relayPid, "utf8")).toBe(claim);
       expect(pidState(starter.pid)).toBe("alive");
     }
+  }, CASE_TIMEOUT_MS);
+});
+
+describe("relay test cleanup signals only its own daemon (cli#1092)", () => {
+  test("a record whose start token differs from the live process is skipped, and a matching token is signalled", async () => {
+    const child = spawnSleep();
+    const liveToken = processStartToken(child.pid);
+    expect(liveToken).not.toBeNull();
+    const differentToken = liveToken === "proc:1" ? "proc:2" : "proc:1";
+
+    writeFileSync(relayPid, record(child.pid, differentToken));
+    stopRecordedRelay();
+    expect(pidState(child.pid)).toBe("alive");
+
+    writeFileSync(relayPid, record(child.pid, liveToken));
+    stopRecordedRelay();
+    await waitGone(child.pid);
   }, CASE_TIMEOUT_MS);
 });
