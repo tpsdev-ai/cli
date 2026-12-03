@@ -235,7 +235,7 @@ const EXPIRY_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
  *
  * @returns {number | null}
  */
-function expiryDayMs(value) {
+export function expiryDayMs(value) {
   if (!EXPIRY_DATE_RE.test(value)) return null;
   const [year, month, day] = value.split("-").map(Number);
   if (month < 1 || month > 12 || day < 1) return null;
@@ -252,6 +252,104 @@ function expiryDayMs(value) {
     return null;
   }
   return date.getTime();
+}
+
+/**
+ * Parse `docs/audit-exceptions.md` entries after `## Exceptions`; validate every
+ * subsequent nonblank line. An entry is keyed by its lockfile and name@version;
+ * every GHSA token must currently be reported for that copy.
+ * Expiry dates include their UTC day.
+ *
+ * @returns {{ entries: Map<string, {lockfile: string, name: string, version: string,
+ *             ghsas: Set<string>, expires: string, reason: string, line: number}>,
+ *             errors: Array<{line: number, text: string, message: string, key: string | null}> }}
+ */
+export function parseAuditExceptions(text, nowMs = Date.now()) {
+  const entries = new Map();
+  const errors = [];
+  const now = new Date(nowMs);
+  const todayMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  const lines = String(text).split(/\r?\n/);
+  const HEADING = /^## Exceptions$/;
+  const GHSA = "GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}";
+  const ENTRY = new RegExp(
+    `^-\\s+(\\S+)\\s+(\\S+@\\S+)\\s+((?:${GHSA})(?:\\s*,\\s*${GHSA})*)\\s*\\|\\s*expires:([^\\s|]+)\\s*\\|\\s*reason:\\s*(\\S.*)$`,
+  );
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (HEADING.test(lines[i].trim())) {
+      start = i + 1;
+      break;
+    }
+  }
+  if (start === -1) {
+    return {
+      entries,
+      errors: [
+        {
+          line: 0,
+          text: "",
+          message: "no `## Exceptions` heading — the exception list could not be located",
+        },
+      ],
+    };
+  }
+  for (let i = start; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    const line = i + 1;
+    const m = t.match(ENTRY);
+    if (!m) {
+      errors.push({
+        line,
+        text: t,
+        key: null,
+        message:
+          "malformed audit exception: expected `- <lockfile> <name>@<version> GHSA-a,GHSA-b | expires:YYYY-MM-DD | reason: ...`",
+      });
+      continue;
+    }
+    const [, lockfile, key, ghsaList, date, reason] = m;
+    if (lockfile.startsWith("/") || lockfile.split("/").includes("..")) {
+      errors.push({ line, text: t, key, message: `lockfile must be a repository-relative path: ${lockfile}` });
+      continue;
+    }
+    const name = key.slice(0, key.lastIndexOf("@"));
+    const version = key.slice(key.lastIndexOf("@") + 1);
+    if (!name || !SEMVER_RE.test(version)) {
+      errors.push({ line, text: t, key, message: `invalid semver: ${key}` });
+      continue;
+    }
+    const ghsas = ghsaList.split(",").map((token) => token.trim());
+    if (new Set(ghsas).size !== ghsas.length) {
+      errors.push({ line, text: t, key, message: `repeated GHSA token in: ${ghsaList}` });
+      continue;
+    }
+    const expiresMs = expiryDayMs(date);
+    if (expiresMs === null) {
+      errors.push({ line, text: t, key, message: `invalid expiry date: ${date}` });
+      continue;
+    }
+    if (expiresMs < todayMs) {
+      errors.push({ line, text: t, key, message: `exception expired on ${date}` });
+      continue;
+    }
+    const entryKey = `${lockfile} ${key}`;
+    if (entries.has(entryKey)) {
+      errors.push({ line, text: t, key, message: `duplicate exception for ${entryKey}` });
+      continue;
+    }
+    entries.set(entryKey, {
+      lockfile,
+      name,
+      version,
+      ghsas: new Set(ghsas),
+      expires: date,
+      reason: reason.trim(),
+      line,
+    });
+  }
+  return { entries, errors };
 }
 
 /**

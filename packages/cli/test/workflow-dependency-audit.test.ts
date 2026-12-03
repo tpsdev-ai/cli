@@ -81,7 +81,7 @@ describe("scheduled dependency audit (cli#332)", () => {
     const audit = scheduled.jobs.audit;
     expect(audit.if).toBeUndefined();
     expect(audit["continue-on-error"]).toBeUndefined();
-    expect(audit.steps.some((step) => step.run === "bun audit")).toBe(true);
+    expect(audit.steps.some((step) => step.run === "bun scripts/audit-lockfiles.mjs --ci")).toBe(true);
     for (const step of audit.steps) {
       expect(step["continue-on-error"]).toBeUndefined();
       expect(step.if).toBeUndefined();

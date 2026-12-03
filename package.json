@@ -6,7 +6,7 @@
     "packages/*"
   ],
   "scripts": {
-    "audit": "bun audit",
+    "audit": "bun scripts/audit-lockfiles.mjs --ci",
     "build": "(cd packages/cli && bun run build || true) && cd packages/agent && bun run build && cd ../cli && rm -rf dist && bun run build",
     "test": "cd packages/agent && node ../../scripts/test-suite.mjs agent && cd ../cli && node ../../scripts/test-suite.mjs cli && cd ../.. && node scripts/test-suite.mjs root-test ./test",
     "lint": "cd packages/cli && bun run lint",

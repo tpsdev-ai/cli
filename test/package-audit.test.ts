@@ -15,7 +15,7 @@ describe("root dependency audit (cli#390)", () => {
     expect(job.if).toBeUndefined();
     expect(job["continue-on-error"]).toBeUndefined();
     const steps = job.steps.filter((s) => s.run === pkg.scripts.audit);
-    expect(pkg.scripts.audit).toBe("bun audit");
+    expect(pkg.scripts.audit).toBe("bun scripts/audit-lockfiles.mjs --ci");
     expect(steps).toHaveLength(1);
     expect(steps[0].if).toBeUndefined();
     expect(steps[0]["continue-on-error"]).toBeUndefined();
