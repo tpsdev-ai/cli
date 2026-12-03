@@ -68,7 +68,7 @@
     "react": "^18.3.1",
     "safe-regex": "^2.1.1",
     "snooplogg": "^6.1.1",
-    "ws": "^8.19.0",
+    "ws": "^8.23.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
