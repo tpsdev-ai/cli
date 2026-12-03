@@ -607,30 +607,18 @@ describe("nested, untracked and unknown lockfiles", () => {
     write(root, "package.json", `${JSON.stringify(packageJson({ ws: "8.23.0" }), null, 2)}\n`);
     writeJson(root, "bun.lock", bunLock({ dependencies: { ws: "8.23.0" } }));
     write(root, "plugins/x/package.json", `${JSON.stringify(packageJson({ ws: "8.21.3" }), null, 2)}\n`);
-    writeJson(root, "plugins/x/package-lock.json", {
-      name: "fixture",
-      version: "1.0.0",
-      lockfileVersion: 3,
-      requires: true,
-      packages: {
-        "": { name: "fixture", version: "1.0.0", dependencies: { ws: "8.21.3" } },
-        "node_modules/ws": {
-          version: "8.21.3",
-          resolved: "https://registry.npmjs.org/ws/-/ws-8.21.3.tgz",
-          integrity: "sha512-aaaa",
-        },
-      },
-    });
+    writeJson(root, "plugins/x/bun.lock", bunLock({ dependencies: { ws: "8.21.3" } }));
     writeExceptions(root);
     initRepo(root);
     track(root, "package.json", "bun.lock", "plugins/x/package.json", "docs/audit-exceptions.md");
     const ignored = await runGate(root);
     expect(ignored.exit, ignored.output).toBe(0);
 
-    track(root, "plugins/x/package-lock.json");
+    track(root, "plugins/x/bun.lock");
     const seen = await runGate(root);
     expect(seen.exit, seen.output).toBe(1);
-    expect(seen.output).toContain("plugins/x/package-lock.json");
+    expect(seen.output).toContain("plugins/x/bun.lock");
+    expect(seen.output).toContain("ws@8.21.3");
   }, T);
 });
 
