@@ -5840,13 +5840,13 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     expectRefused(run, reason);
   }, 5_000);
 
-  type BashRowResult = { argv: string | null; sudoInvoked: boolean; sudoResolved: string | null; stubSudoPath: string };
+  type BashRowResult = { argv: string | null; status: number | null; sudoInvoked: boolean; sudoResolved: string | null; stubSudoPath: string };
 
   /**
    * Run the row under real bash with stub npm and sudo on PATH. The sudo stub
-   * records that it ran and exits non-zero without executing anything, so a
-   * sudo row never reaches the real sudo (which resets PATH and would run the
-   * real npm as another user).
+   * records that it ran and exits 1 without executing anything, so a sudo row
+   * never reaches the real sudo, which needs no password on a CI runner and,
+   * depending on its configuration, could run a real npm as another user.
    */
   function runBashRow(run: string, timeout = 5_000): BashRowResult {
     const stubDir = mkdtempSync(join(tmpdir(), "npm-stub-"));
@@ -5887,6 +5887,7 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
       }
       return {
         argv,
+        status: result.status,
         sudoInvoked: existsSync(sudoFile),
         sudoResolved,
         stubSudoPath,
@@ -5938,7 +5939,10 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     it(`refuses ${row.run} with a real-bash control`, () => {
       expectRefused(row.run, row.reason);
       const bashRow = runBashRow(row.run);
-      if (/\bsudo\b/.test(row.run)) expect(bashRow.sudoInvoked).toBe(true);
+      if (/\bsudo\b/.test(row.run)) {
+        expect(bashRow.sudoInvoked).toBe(true);
+        expect(bashRow.status).toBe(1);
+      }
       expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
       expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
@@ -5988,7 +5992,10 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     it(`refuses a dynamic word in each position after a modelled prefix: ${row.run.split("\n").pop()}`, () => {
       expectRefused(row.run, /cannot establish the npm ci directory/);
       const bashRow = runBashRow(row.run);
-      if (/\bsudo\b/.test(row.run)) expect(bashRow.sudoInvoked).toBe(true);
+      if (/\bsudo\b/.test(row.run)) {
+        expect(bashRow.sudoInvoked).toBe(true);
+        expect(bashRow.status).toBe(1);
+      }
       expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
       expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
