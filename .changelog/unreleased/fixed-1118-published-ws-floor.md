@@ -1,0 +1,1 @@
+- **The published CLI's `ws` range starts at 8.23.0.** `WsNoiseChannel`'s error path is tested through a real socket: a socket error leaves the channel dead and closes it once with 1011.
