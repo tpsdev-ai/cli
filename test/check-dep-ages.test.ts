@@ -5840,15 +5840,32 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     expectRefused(run, reason);
   }, 5_000);
 
-  /** Run the row under real bash with a stub npm on PATH; return the argv npm received, or null. */
-  function bashArgv(run: string, timeout = 5_000): string | null {
+  type BashRowResult = { argv: string | null; sudoInvoked: boolean; sudoResolved: string | null; stubSudoPath: string };
+
+  /**
+   * Run the row under real bash with stub npm and sudo on PATH. The sudo stub
+   * records that it ran and exits non-zero without executing anything, so a
+   * sudo row never reaches the real sudo (which resets PATH and would run the
+   * real npm as another user).
+   */
+  function runBashRow(run: string, timeout = 5_000): BashRowResult {
     const stubDir = mkdtempSync(join(tmpdir(), "npm-stub-"));
     try {
       const argvFile = join(stubDir, "argv");
+      const sudoFile = join(stubDir, "sudo-ran");
+      const sudoWhich = join(stubDir, "sudo-which");
+      const stubSudoPath = join(stubDir, "sudo");
       writeFileSync(join(stubDir, "npm"), '#!/bin/sh\nprintf "%s" "$*" > "$STUB_ARGV"\n', { mode: 0o755 });
-      const result = spawnSync("bash", ["-c", run], {
+      writeFileSync(stubSudoPath, '#!/bin/sh\n: > "$STUB_SUDO"\nexit 1\n', { mode: 0o755 });
+      const result = spawnSync("bash", ["-c", `command -v sudo > "$STUB_SUDO_WHICH"\n${run}`], {
         cwd: stubDir,
-        env: { ...bashEnv, PATH: `${stubDir}:${process.env.PATH ?? ""}`, STUB_ARGV: argvFile },
+        env: {
+          ...bashEnv,
+          PATH: `${stubDir}:${process.env.PATH ?? ""}`,
+          STUB_ARGV: argvFile,
+          STUB_SUDO: sudoFile,
+          STUB_SUDO_WHICH: sudoWhich,
+        },
         encoding: "utf8",
         timeout,
       });
@@ -5856,14 +5873,26 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
       // non-zero exit is still allowed because the row may legitimately fail.
       if (result.error !== undefined) throw result.error;
       if (result.signal !== null) throw new Error(`bash was killed by ${result.signal}`);
+      let argv: string | null = null;
       try {
-        return readFileSync(argvFile, "utf8");
+        argv = readFileSync(argvFile, "utf8");
       } catch {
-        return null;
+        // the row did not run the stub npm
       }
+      return {
+        argv,
+        sudoInvoked: existsSync(sudoFile),
+        sudoResolved: existsSync(sudoWhich) ? readFileSync(sudoWhich, "utf8").trim() : null,
+        stubSudoPath,
+      };
     } finally {
       rmSync(stubDir, { recursive: true, force: true });
     }
+  }
+
+  /** Run the row under real bash with stub npm and sudo on PATH; return the argv npm received, or null. */
+  function bashArgv(run: string, timeout = 5_000): string | null {
+    return runBashRow(run, timeout).argv;
   }
 
   it("fails the real-bash helper when the control does not finish", () => {
@@ -5902,7 +5931,10 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of statics) {
     it(`refuses ${row.run} with a real-bash control`, () => {
       expectRefused(row.run, row.reason);
-      expect(bashArgv(row.run)).toBe(row.argv);
+      const bashRow = runBashRow(row.run);
+      if (/\bsudo\b/.test(row.run)) expect(bashRow.sudoInvoked).toBe(true);
+      expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
+      expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
 
@@ -5949,7 +5981,10 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of dynamicWords) {
     it(`refuses a dynamic word in each position after a modelled prefix: ${row.run.split("\n").pop()}`, () => {
       expectRefused(row.run, /cannot establish the npm ci directory/);
-      expect(bashArgv(row.run)).toBe(row.argv);
+      const bashRow = runBashRow(row.run);
+      if (/\bsudo\b/.test(row.run)) expect(bashRow.sudoInvoked).toBe(true);
+      expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
+      expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
 
