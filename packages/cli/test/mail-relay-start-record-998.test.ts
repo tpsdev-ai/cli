@@ -3,9 +3,9 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { acquireMailLockSync, pidState, processStartToken, type MailLock } from "@tpsdev-ai/agent";
-import { readPidFile, removePidFile } from "../src/utils/pid-file.js";
+import { parsePidFile, readPidFile, removePidFile, snapshotPidRecord } from "../src/utils/pid-file.js";
 import {
   RELAY_PID_LOCK_TIMEOUT_MS,
   claimRelayPidRecord,
@@ -185,12 +185,17 @@ function holdRecordLockElsewhere(): string {
   return held;
 }
 
-/** SIGKILL the recorded pid only when the record is `running` (its start token
- *  matches) and the pid is not this process. */
-function stopRecordedRelay(): void {
+/** SIGKILL the recorded pid only when the record's start token still matches
+ *  that process's live token, and the pid is not this process. This checks the
+ *  record's pid and start token; it does not prove the process is this test's
+ *  daemon. A null or unreadable live token is a skip, never a signal. */
+function stopRecordedRelay(resolveToken: (pid: number) => string | null = processStartToken): void {
   try {
-    const state = readPidFile(relayPid);
-    if (state.kind === "running" && state.pid !== process.pid) killPid(state.pid);
+    const snapshot = snapshotPidRecord(relayPid);
+    const state = snapshot.raw === null ? null : parsePidFile(snapshot.raw.toString("utf-8"));
+    if (state?.kind !== "record" || state.startToken === null || state.pid === process.pid) return;
+    const liveToken = resolveToken(state.pid);
+    if (liveToken !== null && liveToken === state.startToken) killPid(state.pid);
   } catch {
     /* no record */
   }
@@ -216,6 +221,10 @@ afterEach(() => {
   if (savedHome === undefined) delete process.env.HOME;
   else process.env.HOME = savedHome;
   rmSync(home, { recursive: true, force: true });
+});
+
+afterEach(() => {
+  mock.restore();
 });
 
 describe("relay start and the pid record", () => {
@@ -1169,6 +1178,63 @@ describe("relay start and the pid record", () => {
       expect(message).not.toContain(verified ? unverifiedMessage : verifiedMessage);
       expect(readFileSync(relayPid, "utf8")).toBe(claim);
       expect(pidState(starter.pid)).toBe("alive");
+    }
+  }, CASE_TIMEOUT_MS);
+});
+
+describe("relay test cleanup signals only a process whose live start token matches the record (cli#1092)", () => {
+  test("a record whose start token differs from the live process is skipped, and a matching token is signalled", async () => {
+    const child = spawnSleep();
+    const liveToken = processStartToken(child.pid);
+    expect(liveToken).not.toBeNull();
+    const differentToken = liveToken === "proc:1" ? "proc:2" : "proc:1";
+
+    const killSpy = spyOn(process, "kill");
+    try {
+      writeFileSync(relayPid, record(child.pid, differentToken));
+      stopRecordedRelay();
+      const signalled = killSpy.mock.calls.some(([pid, signal]) => pid === child.pid && signal !== 0);
+      expect(signalled).toBe(false);
+
+      writeFileSync(relayPid, record(child.pid, liveToken));
+      stopRecordedRelay();
+      expect(killSpy).toHaveBeenCalledWith(child.pid, "SIGKILL");
+      await child.exited;
+    } finally {
+      killSpy.mockRestore();
+      child.kill("SIGKILL");
+    }
+  }, CASE_TIMEOUT_MS);
+
+  test("a record whose live start token reads null is not signalled", async () => {
+    const child = spawnSleep();
+    const liveToken = processStartToken(child.pid);
+    expect(liveToken).not.toBeNull();
+
+    const killSpy = spyOn(process, "kill");
+    try {
+      writeFileSync(relayPid, record(child.pid, liveToken));
+      stopRecordedRelay(() => null);
+      const signalled = killSpy.mock.calls.some(([pid, signal]) => pid === child.pid && signal !== 0);
+      expect(signalled).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+      child.kill("SIGKILL");
+    }
+  }, CASE_TIMEOUT_MS);
+
+  test("a record with a null start token is not signalled when the live token is also null", async () => {
+    const child = spawnSleep();
+
+    const killSpy = spyOn(process, "kill");
+    try {
+      writeFileSync(relayPid, record(child.pid, null));
+      stopRecordedRelay(() => null);
+      const signalled = killSpy.mock.calls.some(([pid, signal]) => pid === child.pid && signal !== 0);
+      expect(signalled).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+      child.kill("SIGKILL");
     }
   }, CASE_TIMEOUT_MS);
 });
