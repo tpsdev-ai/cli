@@ -6,8 +6,13 @@
  * audited with `bun audit`, from a temporary copy of the lockfile and its
  * package.json, so a nested lock is not audited as the root one. Tracked
  * package-lock.json files are audited with `npm audit --package-lock-only` in
- * their own directory, so local file: links resolve, under a controlled npm
- * configuration. Other tracked lockfile kinds are refused, never skipped.
+ * their own directory (and with that directory as `--prefix`), so local file:
+ * links resolve, under a controlled npm configuration. A tracked file that
+ * `isLockfileName` recognizes as another kind — `bun.lockb`, `yarn.lock`,
+ * `pnpm-lock.yaml`, `npm-shrinkwrap.json`, `deno.lock`, any name ending
+ * `.lock` or `.lockb`, and any `lock.json`/`lock.yaml`/`lock.yml` name or
+ * `-lock.json`/`-lock.yaml`/`-lock.yml`/`.lock.json`/`.lock.yaml`/`.lock.yml`
+ * suffix — is refused, never skipped.
  *
  * Findings are matched against the lock's own copies and covered by dated,
  * per-lockfile entries in docs/audit-exceptions.md.
@@ -313,6 +318,7 @@ function auditNpmLock(lockfile) {
         "--include=dev",
         "--include=optional",
         "--include=peer",
+        `--prefix=${directory}`,
         `--registry=${REGISTRY}`,
         `--audit-registry=${REGISTRY}`,
       ],

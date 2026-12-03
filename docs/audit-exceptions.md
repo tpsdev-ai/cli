@@ -2,8 +2,12 @@
 
 `scripts/audit-lockfiles.mjs` audits every tracked lockfile it supports:
 `bun.lock` with `bun audit`, and `package-lock.json` with
-`npm audit --package-lock-only`. A tracked lockfile of another kind is refused,
-never skipped.
+`npm audit --package-lock-only`. A tracked file that the gate's
+`isLockfileName` recognizes as a kind other than those two — `bun.lockb`,
+`yarn.lock`, `pnpm-lock.yaml`, `npm-shrinkwrap.json`, `deno.lock`, any name
+ending `.lock` or `.lockb`, and any `lock.json`/`lock.yaml`/`lock.yml` name or
+`-lock.json`/`-lock.yaml`/`-lock.yml`/`.lock.json`/`.lock.yaml`/`.lock.yml`
+suffix — is refused, never skipped.
 
 Add one line per exception under `## Exceptions`, in this exact shape:
 
@@ -22,7 +26,9 @@ Add one line per exception under `## Exceptions`, in this exact shape:
 - `reason` says why the copy waits; an empty reason is refused.
 
 A duplicate `<lockfile> <name>@<version>` line and a repeated GHSA token in one
-line are refused. A GHSA reported against a copy but not listed exits 1.
+line are refused. A GHSA reported against a copy but not listed exits 1, but a
+refusal or an unused entry (exit 2) takes precedence over it: when a run has
+both, the gate reports both and exits 2.
 
 Every non-blank line under the heading must be an entry. The set below is what
 the gate reported on the head that added it; it is not a claim about later heads.
@@ -40,7 +46,7 @@ red.
 - plugins/openclaw-github-review/package-lock.json body-parser@2.3.0 GHSA-27r3-jxmh-p828 | expires:2026-12-31 | reason: in-range fix to 2.4.0 lands in slice B
 - plugins/openclaw-github-review/package-lock.json cross-spawn@7.0.6 GHSA-ghv9-86vm-4v8m | expires:2026-12-14 | reason: fixed in 7.1.0, which clears the 7-day release-age gate on 2026-12-05; slice B must land before this expiry
 - plugins/openclaw-github-review/package-lock.json fast-uri@3.1.8 GHSA-w74x-v6f9-j3xg,GHSA-xhq7-xmqj-769h,GHSA-wjr9-j795-jxcr,GHSA-333x-w4r6-6crp | expires:2026-12-31 | reason: in-range fix to 3.1.9 lands in slice B
-- plugins/openclaw-github-review/package-lock.json hono@4.13.10 GHSA-5r4p-p66f-jhc7,GHSA-4m76-xfj5-7975,GHSA-h7mg-cq63-vhpq,GHSA-46wx-v44x-9hh2,GHSA-4h7h-rv7c-7m2v,GHSA-3gg2-335m-rxc6 | expires:2026-12-31 | reason: the existing hono override is raised to 4.13.16 in slice B
+- plugins/openclaw-github-review/package-lock.json hono@4.13.10 GHSA-5r4p-p66f-jhc7,GHSA-4m76-xfj5-7975,GHSA-h7mg-cq63-vhpq,GHSA-46wx-v44x-9hh2,GHSA-4h7h-rv7c-7m2v,GHSA-3gg2-335m-rxc6 | expires:2026-12-31 | reason: hono raised to 4.13.16 (new override) in slice B
 - plugins/openclaw-github-review/package-lock.json ip-address@10.7.2 GHSA-rxp7-6hxx-x8q5 | expires:2026-12-31 | reason: in-range fix to >=10.7.4 lands in slice B
 - plugins/openclaw-github-review/package-lock.json minimatch@10.2.6 GHSA-g3hv-75wg-m249,GHSA-c859-jr93-m5j4 | expires:2026-12-31 | reason: the fix needs an openclaw major upgrade (2026.12.1), which is outside slice B
 - plugins/openclaw-github-review/package-lock.json qs@6.16.0 GHSA-6pq8-jhm2-2vcw | expires:2026-12-31 | reason: in-range fix to >=6.16.1 lands in slice B

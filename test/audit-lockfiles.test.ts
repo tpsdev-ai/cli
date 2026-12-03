@@ -1,11 +1,14 @@
 /**
  * test/audit-lockfiles.test.ts — the tracked-lockfile audit gate (cli#1118).
  *
- * Every case runs scripts/audit-lockfiles.mjs against a throwaway git fixture
+ * Most cases run scripts/audit-lockfiles.mjs against a throwaway git fixture
  * root through TPS_AUDIT_ROOT, with a loopback registry serving the npm bulk
- * advisory endpoint. The npm engine cases need a real npm; the Docker
- * Integration image ships none, so they skip there. The Unit & Integration
- * lane sets TPS_TEST_REQUIRE_NPM=1 and fails if npm is missing.
+ * advisory endpoint. The `--ci` refusal cases do not use TPS_AUDIT_ROOT: they
+ * run the gate in this repository or in a staged copy of it. The report-shim
+ * cases replace the engine with a fake command and do not use the loopback
+ * registry. The npm engine cases need a real npm; the Docker Integration image
+ * ships none, so they skip there. The Unit & Integration lane sets
+ * TPS_TEST_REQUIRE_NPM=1 and fails if npm is missing.
  */
 
 import { afterAll, describe, expect, it } from "bun:test";
@@ -22,6 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseAuditExceptions } from "../scripts/lib/check-dep-ages-collect.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const GATE = join(REPO, "scripts", "audit-lockfiles.mjs");
@@ -35,8 +39,14 @@ if (!HAVE_NPM) {
   console.log("audit-lockfiles npm cases: skipped — npm is not on PATH");
 }
 const npmIt = HAVE_NPM ? it : it.skip;
-const npmDescribe = HAVE_NPM ? describe : describe.skip;
 const T = 60_000;
+
+/** A YYYY-MM-DD expiry a month past the test's UTC day, so fixtures do not lapse. */
+function futureExpiry(days = 30) {
+  return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+const EXPIRES = futureExpiry();
 
 const SCRATCH = mkdtempSync(join(tmpdir(), "audit-lockfiles-test-"));
 const LIVE = [];
@@ -291,6 +301,49 @@ function fakeCommandBin(name, body) {
   return bin;
 }
 
+describe("the exceptions parser's documented rules", () => {
+  const NOW = Date.parse("2026-12-15T12:00:00Z");
+
+  it("splits a scoped name from its version", () => {
+    const { entries, errors } = parseAuditExceptions(
+      "## Exceptions\n\n- plugins/x/package-lock.json @scope/pkg@1.0.0 GHSA-aaaa-bbbb-cccc | expires:2027-01-31 | reason: tracked\n",
+      NOW,
+    );
+    expect(errors).toEqual([]);
+    const entry = entries.get("plugins/x/package-lock.json @scope/pkg@1.0.0");
+    expect(entry?.name).toBe("@scope/pkg");
+    expect(entry?.version).toBe("1.0.0");
+  });
+
+  it("accepts an expiry through the end of its UTC day and refuses the next day", () => {
+    const line =
+      "plugins/x/package-lock.json pkg@1.2.3 GHSA-aaaa-bbbb-cccc | expires:2026-12-31 | reason: tracked";
+    const lastMoment = parseAuditExceptions(
+      `## Exceptions\n\n- ${line}\n`,
+      Date.parse("2026-12-31T23:59:59Z"),
+    );
+    expect(lastMoment.errors).toEqual([]);
+    const nextDay = parseAuditExceptions(
+      `## Exceptions\n\n- ${line}\n`,
+      Date.parse("2027-01-01T00:00:00Z"),
+    );
+    expect(nextDay.errors[0]?.message).toBe("exception expired on 2026-12-31");
+  });
+
+  it("refuses an impossible calendar date", () => {
+    const { errors } = parseAuditExceptions(
+      "## Exceptions\n\n- plugins/x/package-lock.json pkg@1.2.3 GHSA-aaaa-bbbb-cccc | expires:2026-02-30 | reason: tracked\n",
+      NOW,
+    );
+    expect(errors[0]?.message).toBe("invalid expiry date: 2026-02-30");
+  });
+
+  it("refuses a document with no Exceptions heading", () => {
+    const { errors } = parseAuditExceptions("# Audit exceptions\n\nnothing here\n", NOW);
+    expect(errors[0]?.message).toContain("no `## Exceptions` heading");
+  });
+});
+
 describe("the gate on a bun.lock", () => {
   it("exits 0 for a clean lock", async () => {
     const root = bunFixture("bun-clean", { dependencies: { ws: "8.23.0" } });
@@ -376,6 +429,126 @@ describe("the gate on a bun.lock", () => {
     expect(result.output).toContain("local local");
     expect(result.output).toContain("no registry copies");
   }, T);
+
+  it("refuses an advisory whose range matches no locked copy", async () => {
+    const root = bunFixture("bun-unmatched-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "^9.0.0",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("matches no locked copy");
+  }, T);
+
+  it("refuses an advisory whose range is unparseable", async () => {
+    const root = bunFixture("bun-bad-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "not-a-range",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses a record whose version is not strict semver", async () => {
+    const root = caseRoot("bun-invalid-version");
+    write(root, "plugins/x/package.json", `${JSON.stringify(packageJson({ x: "1.2.3" }), null, 2)}\n`);
+    writeJson(root, "plugins/x/bun.lock", {
+      lockfileVersion: 1,
+      configVersion: 0,
+      workspaces: { "": { name: "fixture", version: "1.0.0", dependencies: { x: "1.2.3" } } },
+      packages: { x: ["x@1.2.3-.", "", {}, "sha512-aaaa"] },
+    });
+    writeExceptions(root);
+    initRepo(root);
+    track(root, "plugins/x/package.json", "plugins/x/bun.lock", "docs/audit-exceptions.md");
+    const result = await runGate(root);
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable version: 1.2.3-.");
+  }, T);
+
+  it("keeps a prerelease plus build version in the finding", async () => {
+    const root = bunFixture("bun-prerelease-build", { dependencies: { pkg: "1.2.3-rc.1+build.7" } });
+    const result = await runWithBunReport(root, {
+      pkg: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: ">=1.2.3-rc.1 <2.0.0",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(1);
+    expect(result.output).toContain("pkg@1.2.3-rc.1+build.7");
+  }, T);
+
+  it("exits 1 when a reported GHSA is not on the copy's exception line", async () => {
+    const root = bunFixture("bun-partial-ghsa", { dependencies: { ws: "8.21.3" } });
+    writeExceptions(root, [
+      `- plugins/x/bun.lock ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: tracked`,
+    ]);
+    track(root, "docs/audit-exceptions.md");
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: ">=8.0.0 <8.23.0",
+        },
+        {
+          url: "https://github.com/advisories/GHSA-aaaa-bbbb-cccc",
+          vulnerable_versions: ">=8.0.0 <8.23.0",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(1);
+    expect(result.output).toContain("plugins/x/bun.lock: ws@8.21.3 GHSA-aaaa-bbbb-cccc");
+    expect(result.output).not.toContain("unused");
+  }, T);
+
+  it("the package-script command line reaches the scan under Bun's script environment", async () => {
+    REGISTRY.clear();
+    const root = bunFixture("package-script", { dependencies: { ws: "8.23.0" } });
+    for (const path of [
+      "scripts/audit-lockfiles.mjs",
+      "scripts/lib/audit-lockfiles-lib.mjs",
+      "scripts/lib/check-dep-ages-collect.mjs",
+    ]) {
+      write(root, path, readFileSync(join(REPO, path), "utf8"));
+    }
+    const script = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8")).scripts.audit;
+    const args = script.replace(/^bun\s+/, "").split(/\s+/);
+    expect(args).toEqual(["scripts/audit-lockfiles.mjs"]);
+    const proc = Bun.spawn([BUN, ...args], {
+      cwd: root,
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? root,
+        TMPDIR: process.env.TMPDIR ?? tmpdir(),
+        TPS_AUDIT_ROOT: root,
+        TPS_AUDIT_REGISTRY: REGISTRY.registry,
+        npm_config_local_prefix: root,
+        npm_config_user_agent: "bun/1.3.10 npm/? node/v22.0.0 linux x64",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: T,
+    });
+    const [stdout, stderr, exit] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    const output = stdout + stderr;
+    expect(exit, output).toBe(0);
+    expect(output).toContain("Auditing plugins/x/bun.lock");
+  }, T);
 });
 
 describe("the gate on a package-lock.json", () => {
@@ -398,7 +571,7 @@ describe("the gate on a package-lock.json", () => {
     REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0");
     const root = npmFixture("npm-exception", { dependencies: { ws: "8.21.3" } });
     writeExceptions(root, [
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: waiting for the update",
+      `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: waiting for the update`,
     ]);
     track(root, "docs/audit-exceptions.md");
     const covered = await runGate(root);
@@ -421,7 +594,7 @@ describe("the gate on a package-lock.json", () => {
       },
     });
     writeExceptions(other, [
-      "- plugins/y/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: wrong lockfile",
+      `- plugins/y/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: wrong lockfile`,
     ]);
     initRepo(other);
     track(
@@ -441,23 +614,28 @@ describe("the gate on a package-lock.json", () => {
 
   npmIt("refuses an expired entry, an entry with no reason, and an unused GHSA", async () => {
     REGISTRY.clear();
+    REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0");
     const expired = npmFixture("npm-expired", { dependencies: { ws: "8.21.3" } });
     writeExceptions(expired, [
       "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2020-01-01 | reason: too late",
     ]);
     track(expired, "docs/audit-exceptions.md");
-    expect((await runGate(expired)).exit).toBe(2);
+    const expiredResult = await runGate(expired);
+    expect(expiredResult.exit, expiredResult.output).toBe(2);
+    expect(expiredResult.output).toContain("exception expired on 2020-01-01");
 
     const noReason = npmFixture("npm-no-reason", { dependencies: { ws: "8.21.3" } });
     writeExceptions(noReason, [
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason:",
+      `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason:`,
     ]);
     track(noReason, "docs/audit-exceptions.md");
-    expect((await runGate(noReason)).exit).toBe(2);
+    const noReasonResult = await runGate(noReason);
+    expect(noReasonResult.exit, noReasonResult.output).toBe(2);
+    expect(noReasonResult.output).toContain("malformed audit exception");
 
     const unused = npmFixture("npm-unused", { dependencies: { ws: "8.23.0" } });
     writeExceptions(unused, [
-      "- plugins/x/package-lock.json ws@8.23.0 GHSA-aaaa-bbbb-cccc | expires:2026-12-31 | reason: nothing reports it",
+      `- plugins/x/package-lock.json ws@8.23.0 GHSA-aaaa-bbbb-cccc | expires:${EXPIRES} | reason: nothing reports it`,
     ]);
     track(unused, "docs/audit-exceptions.md");
     expect((await runGate(unused)).exit).toBe(2);
@@ -465,8 +643,7 @@ describe("the gate on a package-lock.json", () => {
 
   npmIt("a duplicate line and a repeated GHSA token are refused", async () => {
     const duplicate = npmFixture("npm-duplicate", { dependencies: { ws: "8.21.3" } });
-    const line =
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: once";
+    const line = `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: once`;
     writeExceptions(duplicate, [line, line]);
     track(duplicate, "docs/audit-exceptions.md");
     const dup = await runGate(duplicate);
@@ -475,7 +652,7 @@ describe("the gate on a package-lock.json", () => {
 
     const repeated = npmFixture("npm-repeated", { dependencies: { ws: "8.21.3" } });
     writeExceptions(repeated, [
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr,GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: twice",
+      `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr,GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: twice`,
     ]);
     track(repeated, "docs/audit-exceptions.md");
     const rep = await runGate(repeated);
@@ -520,7 +697,7 @@ describe("the gate on a package-lock.json", () => {
     expect(first.output).toContain("ws@8.21.3");
 
     writeExceptions(root, [
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: two nodes wait",
+      `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: two nodes wait`,
     ]);
     track(root, "docs/audit-exceptions.md");
     const covered = await runGate(root);
@@ -553,7 +730,7 @@ describe("the gate on a package-lock.json", () => {
       },
     });
     writeExceptions(otherVersion, [
-      "- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:2026-12-31 | reason: wrong version",
+      `- plugins/x/package-lock.json ws@8.21.3 GHSA-37g9-w4hg-h9qr | expires:${EXPIRES} | reason: wrong version`,
     ]);
     initRepo(otherVersion);
     track(otherVersion, "plugins/x/package.json", "plugins/x/package-lock.json", "docs/audit-exceptions.md");
@@ -581,6 +758,44 @@ describe("the gate on a package-lock.json", () => {
     const link = await runGate(linkRoot);
     expect(link.exit, link.output).toBe(2);
     expect(link.output).toContain("local node_modules/local (link)");
+  }, T);
+
+  npmIt("audits a nested lock under a parent workspaces glob as its own tree", async () => {
+    REGISTRY.clear();
+    REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0");
+    const root = caseRoot("npm-workspace-nested");
+    write(
+      root,
+      "package.json",
+      `${JSON.stringify({ name: "fixture", version: "1.0.0", private: true, workspaces: ["plugins/*"] }, null, 2)}\n`,
+    );
+    write(root, "plugins/x/package.json", `${JSON.stringify(packageJson({ ws: "8.21.3" }), null, 2)}\n`);
+    writeJson(root, "plugins/x/package-lock.json", {
+      name: "fixture",
+      version: "1.0.0",
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        "": { name: "fixture", version: "1.0.0", dependencies: { ws: "8.21.3" } },
+        "node_modules/ws": {
+          version: "8.21.3",
+          resolved: "https://registry.npmjs.org/ws/-/ws-8.21.3.tgz",
+          integrity: "sha512-aaaa",
+        },
+      },
+    });
+    writeExceptions(root);
+    initRepo(root);
+    track(
+      root,
+      "package.json",
+      "plugins/x/package.json",
+      "plugins/x/package-lock.json",
+      "docs/audit-exceptions.md",
+    );
+    const result = await runGate(root);
+    expect(result.exit, result.output).toBe(1);
+    expect(result.output).toContain("plugins/x/package-lock.json: ws@8.21.3");
   }, T);
 });
 
@@ -963,6 +1178,10 @@ describe("the real repository", () => {
     const bunLocks = lockfiles.filter((path) => path.split("/").pop() === "bun.lock");
     const npmLocks = lockfiles.filter((path) => path.split("/").pop() === "package-lock.json");
     expect(lockfiles.length).toBeGreaterThan(0);
+    const bunWs = readFileSync(join(REPO, "bun.lock"), "utf8").match(/"ws": \["ws@([^"]+)"/)?.[1];
+    const npmLock = "plugins/openclaw-github-review/package-lock.json";
+    const npmWs = JSON.parse(readFileSync(join(REPO, npmLock), "utf8")).packages["node_modules/ws"].version;
+    expect(bunWs).toBeDefined();
 
     const root = caseRoot("real-repo");
     const copied = [];
@@ -1018,9 +1237,8 @@ describe("the real repository", () => {
     REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", "<=8.23.0");
     const red = await runGate(root, { path });
     expect(red.exit, red.output).toBe(1);
-    expect(red.output).toContain("bun.lock");
-    expect(red.output).toContain("package-lock.json");
-    expect(red.output).toContain("GHSA-37g9-w4hg-h9qr");
+    expect(red.output).toContain(`    bun.lock: ws@${bunWs} GHSA-37g9-w4hg-h9qr`);
+    expect(red.output).toContain(`    ${npmLock}: ws@${npmWs} GHSA-37g9-w4hg-h9qr`);
 
     for (const [lockfile, bytes] of before) {
       expect(readFileSync(join(root, lockfile)).equals(bytes), `${lockfile} changed`).toBe(true);

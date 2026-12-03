@@ -221,9 +221,9 @@ export function collectNpmLockDeps(lock, lockfile) {
 
 /**
  * The semver grammar the exception gate accepts, shared with the exact-pin
- * check so both read a version the same way.
+ * check and the lockfile audit so they read a version the same way.
  */
-const SEMVER_RE =
+export const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
 
 /** The expiry grammar: four digits for the year, then a two-digit month and day. */

@@ -7,14 +7,35 @@
  * do the parsing, matching and report validation; nothing here touches the
  * filesystem or the network.
  *
- * Semver matching uses Bun.semver (the gate runs under Bun).
+ * Semver matching uses Bun.semver (the gate runs under Bun), after a range
+ * is checked against the range grammar below.
  */
+
+import { SEMVER_RE } from "./check-dep-ages-collect.mjs";
 
 const GHSA_RE = /GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/;
 const LOCAL_VERSION_RE = /^(?:workspace|file|link):/;
-const SEMVER_VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
-/** The GHSA id in an advisory URL, or null when the URL does not carry one. */
+/* The npm range grammar: one or more comparator atoms, or a hyphen range. */
+const RANGE_NUM = "(?:0|[1-9]\\d*)";
+const RANGE_XR = `(?:${RANGE_NUM}|x|X|\\*)`;
+const RANGE_PRE = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
+const RANGE_BUILD = "[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*";
+const RANGE_PARTIAL = `${RANGE_XR}(?:\\.${RANGE_XR}(?:\\.${RANGE_XR}(?:-${RANGE_PRE})?(?:\\+${RANGE_BUILD})?)?)?`;
+const RANGE_OP = "(?:<=|>=|<|>|=)";
+const RANGE_HYPHEN = `${RANGE_PARTIAL}\\s+-\\s+${RANGE_PARTIAL}`;
+const RANGE_ATOM = `(?:${RANGE_HYPHEN}|\\^\\s*${RANGE_PARTIAL}|~\\s*${RANGE_PARTIAL}|${RANGE_OP}?\\s*${RANGE_PARTIAL})`;
+const RANGE_SET = new RegExp(`^\\s*${RANGE_ATOM}(?:\\s+${RANGE_ATOM})*\\s*$`);
+
+/** Whether a string is a syntactically valid npm semver range. */
+export function isValidRange(range) {
+  if (typeof range !== "string") return false;
+  const text = range.trim();
+  if (text === "") return false;
+  return text.split("||").every((part) => RANGE_SET.test(part));
+}
+
+/** The GHSA id in a string containing a GHSA-formatted ID, or null when it carries none. */
 export function ghsaFromUrl(url) {
   if (typeof url !== "string") return null;
   const match = url.match(GHSA_RE);
@@ -76,7 +97,7 @@ export function collectBunRecords(lock) {
       locals.push({ name, spec });
       continue;
     }
-    if (!SEMVER_VERSION_RE.test(version)) {
+    if (!SEMVER_RE.test(version)) {
       problems.push(`record ${key} has an unreadable version: ${version}`);
       continue;
     }
@@ -145,9 +166,10 @@ export function collectNpmRecords(lock) {
  * Validate a `bun audit --json` report and match it against the lock's copies.
  *
  * Contract: `{}` is clean; every top-level value is a non-empty array of
- * advisories; every advisory carries a GHSA URL and a non-empty
- * `vulnerable_versions`. A finding is (lockfile, name@version, GHSA) for each
- * copy whose version satisfies the advisory's range.
+ * advisories; every advisory carries a string with a GHSA-formatted ID and a
+ * non-empty, parseable `vulnerable_versions` range. A finding is (lockfile,
+ * name@version, GHSA) for each copy whose version satisfies the range; a range
+ * that matches no locked copy is a problem.
  *
  * @returns {{ findings: Array<{lockfile: string, name: string, version: string, ghsa: string}>,
  *             problems: string[] }}
@@ -180,11 +202,20 @@ export function evaluateBunReport({ report, copies, lockfile }) {
         problems.push(`an advisory for ${name} has no vulnerable_versions`);
         continue;
       }
+      if (!isValidRange(advisory.vulnerable_versions)) {
+        problems.push(`an advisory for ${name} has an unreadable range: ${advisory.vulnerable_versions}`);
+        continue;
+      }
+      let matched = false;
       for (const copy of copies) {
         if (copy.name !== name) continue;
         if (satisfies(copy.version, advisory.vulnerable_versions)) {
+          matched = true;
           findings.push({ lockfile, name, version: copy.version, ghsa });
         }
+      }
+      if (!matched) {
+        problems.push(`an advisory for ${name} range ${advisory.vulnerable_versions} matches no locked copy`);
       }
     }
   }
@@ -196,10 +227,11 @@ export function evaluateBunReport({ report, copies, lockfile }) {
  *
  * Every reported entry is accounted for: it carries at least one direct `via`
  * object, or every string `via` names another reported entry. Each direct
- * object must name its own entry, carry a GHSA URL and a range, and match at
- * least one of the entry's nodes in the lock. Entries reached only through
- * strings are not findings on their own copy. `metadata.dependencies.total`
- * must equal the lock's non-root package count, which catches an empty report.
+ * object must name its own entry, carry a string with a GHSA-formatted ID and
+ * a range, and match at least one of the entry's nodes in the lock. Entries
+ * reached only through strings are not findings on their own copy.
+ * `metadata.dependencies.total` must equal the lock's non-root package count,
+ * which catches an empty report.
  *
  * @returns {{ findings: Array<{lockfile: string, name: string, version: string, ghsa: string}>,
  *             problems: string[] }}
