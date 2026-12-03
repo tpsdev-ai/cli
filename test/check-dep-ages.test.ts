@@ -5879,10 +5879,16 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
       } catch {
         // the row did not run the stub npm
       }
+      let sudoResolved: string | null = null;
+      try {
+        sudoResolved = readFileSync(sudoWhich, "utf8").trim();
+      } catch {
+        // command -v sudo wrote nothing
+      }
       return {
         argv,
         sudoInvoked: existsSync(sudoFile),
-        sudoResolved: existsSync(sudoWhich) ? readFileSync(sudoWhich, "utf8").trim() : null,
+        sudoResolved,
         stubSudoPath,
       };
     } finally {
