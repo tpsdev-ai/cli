@@ -35,7 +35,7 @@ When modifying the branch daemon or transport layers, keep the following securit
 ## Code Quality
 
 - We use Biome for linting. Run `bun run lint` before committing.
-- Run `bun run audit` for this repo's dependency audit: it audits every tracked `bun.lock` and `package-lock.json` with the same command CI's Dependency Audit runs. Auditing the tracked `package-lock.json` files needs npm on `PATH`. A bare `npm audit` is not a substitute.
+- Run `bun run audit` for this repo's dependency audit: it runs `scripts/audit-lockfiles.mjs`, the script CI's Dependency Audit runs (CI adds `--ci`), over every tracked `bun.lock` and `package-lock.json`. Auditing the tracked `package-lock.json` files needs npm on `PATH`. A bare `npm audit` is not a substitute.
 - Ensure all tests pass (`bun run test`). We aim for high test coverage, especially in `packages/cli/src/utils/identity.ts`, `packages/cli/src/utils/relay.ts`, and the transport layers.
 - Write tests for new features.
 

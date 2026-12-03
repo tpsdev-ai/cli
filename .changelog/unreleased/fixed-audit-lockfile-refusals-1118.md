@@ -1,1 +1,0 @@
-- **The lockfile audit refuses unmatched Bun advisories and invalid versions.** It now checks advisory ranges and strict semver before matching, and `bun run audit` works because the package script no longer passes the CI-only flag.

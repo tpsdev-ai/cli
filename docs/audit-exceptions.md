@@ -27,8 +27,9 @@ Add one line per exception under `## Exceptions`, in this exact shape:
 
 A duplicate `<lockfile> <name>@<version>` line and a repeated GHSA token in one
 line are refused. A GHSA reported against a copy but not listed exits 1, but a
-refusal or an unused entry (exit 2) takes precedence over it: when a run has
-both, the gate reports both and exits 2.
+refusal or an unused entry (exit 2) takes precedence: a refusal stops the run
+immediately, and when a run has both uncovered advisories and unused entries,
+the gate reports both and exits 2.
 
 Every non-blank line under the heading must be an entry. The set below is what
 the gate reported on the head that added it; it is not a claim about later heads.

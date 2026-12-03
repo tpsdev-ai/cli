@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 /**
- * audit-lockfiles.mjs — audit every tracked lockfile (cli#1118).
+ * audit-lockfiles.mjs — audit the tracked `bun.lock` and `package-lock.json`
+ * files, and refuse any other tracked file `isLockfileName` recognizes as a
+ * lockfile (cli#1118).
  *
  * The tracked lockfile set comes from `git ls-files`. `bun.lock` files are
  * audited with `bun audit`, from a temporary copy of the lockfile and its
