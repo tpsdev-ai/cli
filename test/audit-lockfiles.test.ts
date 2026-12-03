@@ -181,8 +181,14 @@ function startRegistry() {
         }
         requests.push({ path: url.pathname, body });
         const out = {};
-        for (const name of Object.keys(body)) {
-          if (advisories.has(name)) out[name] = advisories.get(name);
+        for (const [name, versions] of Object.entries(body)) {
+          if (!advisories.has(name) || !Array.isArray(versions)) continue;
+          const matched = advisories
+            .get(name)
+            .filter((advisory) =>
+              versions.some((version) => Bun.semver.satisfies(version, advisory.vulnerable_versions)),
+            );
+          if (matched.length > 0) out[name] = matched;
         }
         return Response.json(out);
       }
@@ -307,16 +313,32 @@ describe("the gate on a bun.lock", () => {
     REGISTRY.clear();
     REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", ">=8.0.0 <8.23.0");
     const root = caseRoot("bun-nested");
-    write(root, "package.json", `${JSON.stringify(packageJson({ ws: "8.23.0" }), null, 2)}\n`);
-    writeJson(root, "bun.lock", bunLock({ dependencies: { ws: "8.23.0" } }));
-    write(root, "sub/package.json", `${JSON.stringify(packageJson({ ws: "8.21.3" }), null, 2)}\n`);
-    writeJson(root, "sub/bun.lock", bunLock({ dependencies: { ws: "8.21.3" } }));
+    const rootPackage = packageJson({ ws: "8.23.0" });
+    rootPackage.workspaces = ["packages/*"];
+    write(root, "package.json", `${JSON.stringify(rootPackage, null, 2)}\n`);
+    const rootLock = bunLock({ dependencies: { ws: "8.23.0" } });
+    rootLock.workspaces["packages/agent"] = {
+      name: "agent-fixture",
+      version: "1.0.0",
+      dependencies: { ws: "8.21.3" },
+    };
+    rootLock.packages["agent-fixture"] = ["agent-fixture@workspace:packages/agent"];
+    writeJson(root, "bun.lock", rootLock);
+    write(root, "packages/agent/package.json", `${JSON.stringify({ ...packageJson({ ws: "8.21.3" }), name: "agent-fixture" }, null, 2)}\n`);
+    writeJson(root, "packages/agent/bun.lock", bunLock({ dependencies: { ws: "8.21.3" } }));
     writeExceptions(root);
     initRepo(root);
-    track(root, "package.json", "bun.lock", "sub/package.json", "sub/bun.lock", "docs/audit-exceptions.md");
+    track(
+      root,
+      "package.json",
+      "bun.lock",
+      "packages/agent/package.json",
+      "packages/agent/bun.lock",
+      "docs/audit-exceptions.md",
+    );
     const result = await runGate(root);
     expect(result.exit, result.output).toBe(1);
-    expect(result.output).toContain("sub/bun.lock");
+    expect(result.output).toContain("packages/agent/bun.lock");
     expect(result.output).toContain("ws@8.21.3");
   }, T);
 
@@ -412,8 +434,8 @@ describe("the gate on a package-lock.json", () => {
     );
     const mixed = await runGate(other);
     expect(mixed.exit, mixed.output).toBe(2);
-    expect(mixed.output).toContain("plugins/x/package-lock.json");
-    expect(mixed.output).toContain("ws@8.21.3");
+    expect(mixed.output).toContain("Uncovered advisories");
+    expect(mixed.output).toContain("plugins/x/package-lock.json: ws@8.21.3");
     expect(mixed.output).toContain("unused");
   }, T);
 
