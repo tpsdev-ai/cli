@@ -634,7 +634,7 @@ describe("relay handoff under the record lock (cli#1092)", () => {
       expect(stopped.stderr).toContain(`lock root ${lockRoot} is not a directory`);
       expect(stopped.stderr).toContain(`Remove ${lockRoot}`);
       expect(readFileSync(relayPid, "utf8")).toBe(original);
-      expect(pidState(child.pid)).toBe("alive");
+      expect(relayChildExitState(child.pid, child.exitCode, child.signalCode)).toBe("alive");
     },
     CASE_TIMEOUT_MS,
   );
