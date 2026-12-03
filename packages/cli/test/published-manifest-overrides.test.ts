@@ -41,9 +41,9 @@ interface ManifestEntry {
   manifest: Manifest;
 }
 
-/** The floor of a lower-bounded release range this repo understands: an exact
- *  `X.Y.Z`, `=X.Y.Z`, `>=X.Y.Z`, `^X.Y.Z` or `~X.Y.Z`, with an optional `v`
- *  and surrounding whitespace. Returns null for any other shape. */
+/** Accepts X.Y.Z, =X.Y.Z, >=X.Y.Z, ^X.Y.Z or ~X.Y.Z, with an optional v,
+ *  optional whitespace between the operator and the version, and surrounding
+ *  whitespace. Returns null for any other shape. */
 function minimumOf(range: unknown): Version | null {
   if (typeof range !== "string") return null;
   const match = /^\s*(?:>=|=|\^|~)?\s*v?(\d+)\.(\d+)\.(\d+)\s*$/.exec(range);
@@ -67,6 +67,7 @@ function overrideOffenders(
 ): string[] {
   const offenders: string[] = [];
   for (const { path, manifest } of manifests) {
+    if (manifest.private === true) continue;
     const name = manifest.name ? `${path} (${manifest.name})` : path;
     for (const section of DEPENDENCY_SECTIONS) {
       for (const [dependency, declared] of Object.entries(manifest[section] ?? {})) {
@@ -118,11 +119,27 @@ describe("overrideOffenders helper (#1118)", () => {
     });
   }
 
-  for (const range of ["^8.23.0", "8.23.0", ">=8.23.0", "v8.23.0"]) {
+  for (const range of ["^8.23.0", "8.23.0", ">=8.23.0", "v8.23.0", "=8.23.0", "~8.23.0", " ^8.23.0 ", ">= 8.23.0"]) {
     test(`accepts manifest range ${range}`, () => {
       expect(overrideOffenders([manifestWith("dep-a", range)], override)).toEqual([]);
     });
   }
+
+  test("skips a private manifest", () => {
+    const entry: ManifestEntry = {
+      path: "packages/private-pkg/package.json",
+      manifest: { name: "private-pkg", private: true, dependencies: { "dep-a": "^8.19.0" } },
+    };
+    expect(overrideOffenders([entry], override)).toEqual([]);
+  });
+
+  test("flags the same manifest once it is published", () => {
+    const entry: ManifestEntry = {
+      path: "packages/private-pkg/package.json",
+      manifest: { name: "private-pkg", dependencies: { "dep-a": "^8.19.0" } },
+    };
+    expect(overrideOffenders([entry], override)).toHaveLength(1);
+  });
 
   test("flags a root override with no comparable minimum", () => {
     const offenders = overrideOffenders([manifestWith("dep-a", "^8.23.0")], { "dep-a": "^8" });
@@ -150,10 +167,10 @@ describe("published workspace manifests (#1118)", () => {
           path: relative(REPO_ROOT, path),
           manifest: JSON.parse(readFileSync(path, "utf8")) as Manifest,
         }),
-      )
-      .filter(({ manifest }) => manifest.private !== true);
+      );
 
-    expect(manifests.length).toBeGreaterThan(0);
+    const published = manifests.filter(({ manifest }) => manifest.private !== true);
+    expect(published.length).toBeGreaterThan(0);
     expect(overrideOffenders(manifests, overrides)).toEqual([]);
   });
 });
