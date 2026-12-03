@@ -251,7 +251,7 @@ function auditBunLock(lockfile) {
     console.log(`    ${lockfile}: local ${local.name} (${local.spec}) — outside advisory coverage`);
   }
   if (copies.length === 0) {
-    refuse(`${lockfile}: no registry copies; only local records were found`);
+    refuse(`${lockfile}: no registry copies`);
   }
 
   const manifest = join(dirname(absolute), "package.json");
@@ -293,7 +293,7 @@ function auditNpmLock(lockfile) {
     console.log(`    ${lockfile}: local ${local.entry} (${local.kind}) — outside advisory coverage`);
   }
   if (copies.length === 0) {
-    refuse(`${lockfile}: no registry copies; only local records were found`);
+    refuse(`${lockfile}: no registry copies`);
   }
   const manifest = join(directory, "package.json");
   if (!existsSync(manifest) || !statSync(manifest).isFile()) {

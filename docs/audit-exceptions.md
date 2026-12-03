@@ -1,8 +1,9 @@
 # Dependency audit exceptions
 
-`scripts/audit-lockfiles.mjs` audits every tracked lockfile: `bun.lock` with
-`bun audit`, and `package-lock.json` with `npm audit --package-lock-only`.
-A tracked lockfile of another kind is refused, never skipped.
+`scripts/audit-lockfiles.mjs` audits every tracked lockfile it supports:
+`bun.lock` with `bun audit`, and `package-lock.json` with
+`npm audit --package-lock-only`. A tracked lockfile of another kind is refused,
+never skipped.
 
 Add one line per exception under `## Exceptions`, in this exact shape:
 

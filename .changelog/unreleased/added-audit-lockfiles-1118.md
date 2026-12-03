@@ -1,1 +1,1 @@
-- **Audit every tracked lockfile in the Dependency Audit job.** `bun.lock` is audited with `bun audit` from a temporary copy and `package-lock.json` with `npm audit`, with dated per-lockfile exceptions in `docs/audit-exceptions.md`.
+- **Audit every tracked bun.lock and package-lock.json in the Dependency Audit job.** `bun.lock` is audited with `bun audit` from a temporary copy and `package-lock.json` with `npm audit`, with dated per-lockfile exceptions in `docs/audit-exceptions.md`.

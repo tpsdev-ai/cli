@@ -963,7 +963,7 @@ describe("--ci refuses the host's audit overrides", () => {
 });
 
 describe("the real repository", () => {
-  npmIt("audits every tracked lockfile byte-identically and goes red on one advisory per engine", async () => {
+  npmIt("audits each tracked bun and npm lockfile byte-identically and goes red on one advisory per engine", async () => {
     REGISTRY.clear();
     const tracked = spawnSync("git", ["ls-files", "-z"], { cwd: REPO, encoding: "utf8" }).stdout
       .split("\0")
