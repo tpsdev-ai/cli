@@ -39,7 +39,10 @@ function comparatorsAreStrict(part) {
   return true;
 }
 
-/** Whether a string is a syntactically valid npm semver range. */
+/**
+ * Whether a string is in the gate's supported strict subset of npm semver
+ * ranges. Some ranges npm accepts, such as `1.2` and `*`, are refused by design.
+ */
 export function isValidRange(range) {
   if (typeof range !== "string") return false;
   const text = range.trim();
@@ -120,8 +123,9 @@ export function collectBunRecords(lock) {
 }
 
 /**
- * The registry copies, local records and package count in a v2/v3
- * package-lock.json. The package count is every non-root `packages` entry,
+ * The non-local records (every versioned entry that is neither a link nor a
+ * local `file:`-style record; their origin is not checked), local records and
+ * package count in a v2/v3 package-lock.json. The package count is every non-root `packages` entry,
  * including links: that is the number npm's report counts as dependencies.
  *
  * @returns {{ copies: Array<{entry: string, name: string, version: string}>,

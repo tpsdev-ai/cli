@@ -256,8 +256,9 @@ export function expiryDayMs(value) {
 
 /**
  * Parse `docs/audit-exceptions.md` entries after `## Exceptions`; validate every
- * subsequent nonblank line. An entry is keyed by its lockfile and name@version;
- * every GHSA token must currently be reported for that copy.
+ * subsequent nonblank line. An entry is keyed by its lockfile and name@version.
+ * This parser has no findings input: the caller checks, after collecting
+ * findings, that every GHSA token is currently reported for that copy.
  * Expiry dates include their UTC day.
  *
  * @returns {{ entries: Map<string, {lockfile: string, name: string, version: string,

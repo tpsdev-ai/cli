@@ -364,7 +364,7 @@ function main() {
     console.log(`Auditing ${path} (${kind})...`);
     const result = kind === "bun" ? auditBunLock(path) : auditNpmLock(path);
     console.log(
-      `    ${path}: ${result.copies} registry copies, ${result.locals} local records, ${result.findings.length} findings`,
+      `    ${path}: ${result.copies} non-local records, ${result.locals} local records, ${result.findings.length} findings`,
     );
     findings.push(...result.findings);
   }
