@@ -5840,7 +5840,34 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     expectRefused(run, reason);
   }, 5_000);
 
-  type BashRowResult = { argv: string | null; status: number | null; sudoInvoked: boolean; sudoResolved: string | null; stubSudoPath: string };
+  type BashRowResult = { argv: string | null; status: number | null; sudoInvoked: boolean };
+
+  /**
+   * Authoring-time check over a bash-run row's text, before bash is spawned. A
+   * row that names a privilege command must reach the stub sudo, so it may not
+   * name PATH, name a privilege binary by path, or use a privilege command other
+   * than sudo, and each line must be a NAME=value assignment or a bare sudo
+   * command with no shell operator, so no wrapper (env -i, command -p, a login
+   * shell) can resolve sudo elsewhere. Quotes and backslashes are dropped before
+   * matching; a privilege word spelled dynamically is not seen. Returns the
+   * refusal reasons, empty when the row may run.
+   */
+  function stubSudoEscapes(run: string): string[] {
+    const text = run.replace(/["'\\]/g, "");
+    const privileged = text.match(/\b(?:sudo|doas|pkexec|su)\b/gi);
+    if (privileged === null) return [];
+    const reasons: string[] = [];
+    if (/\bPATH\b/.test(text)) reasons.push("names PATH, so sudo may not resolve to the stub");
+    if (/\/(?:sudo|doas|pkexec|su)\b/i.test(text)) reasons.push("names a privilege binary by path, which bypasses the stub");
+    for (const word of new Set(privileged)) {
+      if (word !== "sudo") reasons.push(`uses ${word}, which the stub does not cover`);
+    }
+    text.split("\n").forEach((line, index) => {
+      if (/^\s*$/.test(line) || /^\s*[A-Za-z_]\w*=[^\s;&|()<>`$]*\s*$/.test(line) || /^\s*sudo(?:\s[^;&|()<>`]*)?$/.test(line)) return;
+      reasons.push(`line ${index + 1} is neither a NAME=value assignment nor a bare sudo command without a shell operator`);
+    });
+    return reasons;
+  }
 
   /**
    * Run the row under real bash with stub npm and sudo on PATH. The sudo stub
@@ -5849,22 +5876,22 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
    * depending on its configuration, could run a real npm as another user.
    */
   function runBashRow(run: string, timeout = 5_000): BashRowResult {
+    const escapes = stubSudoEscapes(run);
+    if (escapes.length > 0) throw new Error(`refusing to run a row that could escape the stub sudo: ${escapes.join("; ")}`);
     const stubDir = mkdtempSync(join(tmpdir(), "npm-stub-"));
     try {
       const argvFile = join(stubDir, "argv");
       const sudoFile = join(stubDir, "sudo-ran");
-      const sudoWhich = join(stubDir, "sudo-which");
       const stubSudoPath = join(stubDir, "sudo");
       writeFileSync(join(stubDir, "npm"), '#!/bin/sh\nprintf "%s" "$*" > "$STUB_ARGV"\n', { mode: 0o755 });
       writeFileSync(stubSudoPath, '#!/bin/sh\n: > "$STUB_SUDO"\nexit 1\n', { mode: 0o755 });
-      const result = spawnSync("bash", ["-c", `command -v sudo > "$STUB_SUDO_WHICH"\n${run}`], {
+      const result = spawnSync("bash", ["-c", run], {
         cwd: stubDir,
         env: {
           ...bashEnv,
           PATH: `${stubDir}:${process.env.PATH ?? ""}`,
           STUB_ARGV: argvFile,
           STUB_SUDO: sudoFile,
-          STUB_SUDO_WHICH: sudoWhich,
         },
         encoding: "utf8",
         timeout,
@@ -5879,18 +5906,10 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
       } catch {
         // the row did not run the stub npm
       }
-      let sudoResolved: string | null = null;
-      try {
-        sudoResolved = readFileSync(sudoWhich, "utf8").trim();
-      } catch {
-        // command -v sudo wrote nothing
-      }
       return {
         argv,
         status: result.status,
         sudoInvoked: existsSync(sudoFile),
-        sudoResolved,
-        stubSudoPath,
       };
     } finally {
       rmSync(stubDir, { recursive: true, force: true });
@@ -5938,12 +5957,12 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of statics) {
     it(`refuses ${row.run} with a real-bash control`, () => {
       expectRefused(row.run, row.reason);
+      expect(stubSudoEscapes(row.run)).toEqual([]);
       const bashRow = runBashRow(row.run);
       if (/\bsudo\b/.test(row.run)) {
         expect(bashRow.sudoInvoked).toBe(true);
         expect(bashRow.status).toBe(1);
       }
-      expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
       expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
@@ -5991,15 +6010,32 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of dynamicWords) {
     it(`refuses a dynamic word in each position after a modelled prefix: ${row.run.split("\n").pop()}`, () => {
       expectRefused(row.run, /cannot establish the npm ci directory/);
+      expect(stubSudoEscapes(row.run)).toEqual([]);
       const bashRow = runBashRow(row.run);
       if (/\bsudo\b/.test(row.run)) {
         expect(bashRow.sudoInvoked).toBe(true);
         expect(bashRow.status).toBe(1);
       }
-      expect(bashRow.sudoResolved).toBe(bashRow.stubSudoPath);
       expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
+
+  it.each([
+    ["PATH=/usr/bin:/bin sudo -Z npm ci", /names PATH/],
+    ["env PATH=/x sudo npm ci", /names PATH/],
+    ["/usr/bin/sudo npm ci", /names a privilege binary by path/],
+    ["doas npm ci", /uses doas, which the stub does not cover/],
+    ["env -i sudo npm ci", /line 1 is neither a NAME=value assignment nor a bare sudo command/],
+    ["command -p sudo npm ci", /line 1 is neither a NAME=value assignment nor a bare sudo command/],
+  ])("refuses a row that could escape the stub sudo from its text alone: %s", (run, reason) => {
+    expect(stubSudoEscapes(run).join("\n")).toMatch(reason);
+  });
+
+  it("passes every row of the statics and dynamic-word bash tables", () => {
+    for (const row of [...statics, ...dynamicWords]) {
+      expect({ run: row.run, escapes: stubSudoEscapes(row.run) }).toEqual({ run: row.run, escapes: [] });
+    }
+  });
 
   const bashWords = [
     String.raw`'en\v'`,
