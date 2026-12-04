@@ -357,6 +357,15 @@ describe("the range helpers", () => {
       expect(isValidRange(range), range).toBe(false);
     }
   });
+
+  it("refuses a hyphen range combined with another comparator in the same alternative", () => {
+    expect(isValidRange("1.2.3 - 2.3.4 >=1.0.0")).toBe(false);
+    expect(satisfies("1.5.0", "1.2.3 - 2.3.4 >=1.0.0")).toBe(false);
+    expect(isValidRange(">=1.0.0 1.2.3 - 2.3.4")).toBe(false);
+    expect(satisfies("1.5.0", ">=1.0.0 1.2.3 - 2.3.4")).toBe(false);
+    expect(isValidRange("1.2.3 - 2.3.4")).toBe(true);
+    expect(isValidRange("1.2.3 - 2.3.4 || >=3.0.0")).toBe(true);
+  });
 });
 
 describe("the gate on a bun.lock", () => {
@@ -475,6 +484,20 @@ describe("the gate on a bun.lock", () => {
         {
           url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
           vulnerable_versions: "not-a-range",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses an advisory whose hyphen range is combined with another comparator", async () => {
+    const root = bunFixture("bun-hyphen-combined-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "1.2.3 - 2.3.4 >=1.0.0",
         },
       ],
     });
@@ -1089,6 +1112,16 @@ describe("unrecognized engine reports are refused", () => {
   it("refuses a via range that is not a valid range", async () => {
     const root = npmFixture("npm-bad-range", { dependencies: { ws: "8.21.3" } });
     const result = await runWithNpmReport(root, npmReport({ via: [directVia({ range: "not-a-range" })] }));
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses a via hyphen range combined with another comparator", async () => {
+    const root = npmFixture("npm-hyphen-combined-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithNpmReport(
+      root,
+      npmReport({ via: [directVia({ range: "1.2.3 - 2.3.4 >=1.0.0" })] }),
+    );
     expect(result.exit, result.output).toBe(2);
     expect(result.output).toContain("unreadable range");
   }, T);

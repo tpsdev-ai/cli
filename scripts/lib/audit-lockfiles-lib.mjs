@@ -39,6 +39,12 @@ function comparatorsAreStrict(part) {
   return true;
 }
 
+/** A hyphen range is the whole `||` alternative: `A - B` alone, with no other comparator. */
+function hyphenRangeStandsAlone(part) {
+  const tokens = part.trim().split(/\s+/);
+  return !tokens.includes("-") || tokens.length === 3;
+}
+
 /**
  * Whether a string is in the gate's supported strict subset of npm semver
  * ranges. Some ranges npm accepts, such as `1.2` and `*`, are refused by design.
@@ -47,7 +53,9 @@ export function isValidRange(range) {
   if (typeof range !== "string") return false;
   const text = range.trim();
   if (text === "") return false;
-  return text.split("||").every((part) => RANGE_SET.test(part) && comparatorsAreStrict(part));
+  return text
+    .split("||")
+    .every((part) => RANGE_SET.test(part) && hyphenRangeStandsAlone(part) && comparatorsAreStrict(part));
 }
 
 /** The GHSA id in a string containing a GHSA-formatted ID, or null when it carries none. */
