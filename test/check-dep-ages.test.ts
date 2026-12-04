@@ -5840,15 +5840,68 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     expectRefused(run, reason);
   }, 5_000);
 
-  /** Run the row under real bash with a stub npm on PATH; return the argv npm received, or null. */
-  function bashArgv(run: string, timeout = 5_000): string | null {
+  type BashRowResult = { argv: string | null; status: number | null; sudoInvoked: boolean };
+
+  /**
+   * Authoring-time check over a bash-run row's text, before bash is spawned. The
+   * stub sudo works through PATH, so the check refuses a row whose text names
+   * PATH. A row that names a privilege command (sudo, sudoedit, doas, pkexec or
+   * su) is refused unless sudo is its only privilege word, it names no privilege
+   * binary by path, and each line is a NAME=value assignment or a bare sudo
+   * command with no shell operator. A row containing a backslash-newline is
+   * refused outright; otherwise quotes and backslashes are dropped before
+   * matching. Returns the refusal reasons, empty when the row may run. It is an
+   * authoring-time guard over this repository's workflow text, not a sandbox: a
+   * PATH name or privilege word spelled dynamically or through ANSI-C `$'...'`
+   * quoting (which is not decoded), and privilege programs not listed, are not
+   * seen.
+   */
+  function stubSudoEscapes(run: string): string[] {
+    if (run.includes("\\\n")) return ["contains a backslash-newline, which could join or split a PATH or privilege word"];
+    const text = run.replace(/["'\\]/g, "");
+    const lines = text.split("\n");
+    const reasons: string[] = [];
+    lines.forEach((line, index) => {
+      if (/\bPATH\b/.test(line)) reasons.push(`line ${index + 1} changes or reads PATH, which the stub sudo depends on`);
+    });
+    const privileged = text.match(/\b(?:sudoedit|sudo|doas|pkexec|su)\b/gi);
+    if (privileged === null) return reasons;
+    if (/\/(?:sudoedit|sudo|doas|pkexec|su)\b/i.test(text)) reasons.push("names a privilege binary by path, which bypasses the stub");
+    for (const word of new Set(privileged)) {
+      if (word !== "sudo") reasons.push(`uses ${word}, which the stub does not cover`);
+    }
+    lines.forEach((line, index) => {
+      if (/^\s*$/.test(line) || /^\s*[A-Za-z_]\w*=[^\s;&|()<>`$]*\s*$/.test(line) || /^\s*sudo(?:\s[^;&|()<>`]*)?$/.test(line)) return;
+      reasons.push(`line ${index + 1} is neither a NAME=value assignment nor a bare sudo command without a shell operator`);
+    });
+    return reasons;
+  }
+
+  /**
+   * Run the row under real bash with stub npm and sudo on PATH. The sudo stub
+   * records that it ran and exits 1 without executing anything, so a sudo row
+   * that resolves to the stub runs nothing; rows the check refuses are never
+   * spawned. The real sudo needs no password on a CI runner and, depending on
+   * its configuration, could run a real npm as another user.
+   */
+  function runBashRow(run: string, timeout = 5_000): BashRowResult {
+    const escapes = stubSudoEscapes(run);
+    if (escapes.length > 0) throw new Error(`refusing to run a row that could escape the stub sudo: ${escapes.join("; ")}`);
     const stubDir = mkdtempSync(join(tmpdir(), "npm-stub-"));
     try {
       const argvFile = join(stubDir, "argv");
+      const sudoFile = join(stubDir, "sudo-ran");
+      const stubSudoPath = join(stubDir, "sudo");
       writeFileSync(join(stubDir, "npm"), '#!/bin/sh\nprintf "%s" "$*" > "$STUB_ARGV"\n', { mode: 0o755 });
+      writeFileSync(stubSudoPath, '#!/bin/sh\n: > "$STUB_SUDO"\nexit 1\n', { mode: 0o755 });
       const result = spawnSync("bash", ["-c", run], {
         cwd: stubDir,
-        env: { ...bashEnv, PATH: `${stubDir}:${process.env.PATH ?? ""}`, STUB_ARGV: argvFile },
+        env: {
+          ...bashEnv,
+          PATH: `${stubDir}:${process.env.PATH ?? ""}`,
+          STUB_ARGV: argvFile,
+          STUB_SUDO: sudoFile,
+        },
         encoding: "utf8",
         timeout,
       });
@@ -5856,14 +5909,25 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
       // non-zero exit is still allowed because the row may legitimately fail.
       if (result.error !== undefined) throw result.error;
       if (result.signal !== null) throw new Error(`bash was killed by ${result.signal}`);
+      let argv: string | null = null;
       try {
-        return readFileSync(argvFile, "utf8");
+        argv = readFileSync(argvFile, "utf8");
       } catch {
-        return null;
+        // the row did not run the stub npm
       }
+      return {
+        argv,
+        status: result.status,
+        sudoInvoked: existsSync(sudoFile),
+      };
     } finally {
       rmSync(stubDir, { recursive: true, force: true });
     }
+  }
+
+  /** Run the row under real bash with stub npm and sudo on PATH; return the argv npm received, or null. */
+  function bashArgv(run: string, timeout = 5_000): string | null {
+    return runBashRow(run, timeout).argv;
   }
 
   it("fails the real-bash helper when the control does not finish", () => {
@@ -5902,7 +5966,13 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of statics) {
     it(`refuses ${row.run} with a real-bash control`, () => {
       expectRefused(row.run, row.reason);
-      expect(bashArgv(row.run)).toBe(row.argv);
+      expect(stubSudoEscapes(row.run)).toEqual([]);
+      const bashRow = runBashRow(row.run);
+      if (/\bsudo\b/.test(row.run)) {
+        expect(bashRow.sudoInvoked).toBe(true);
+        expect(bashRow.status).toBe(1);
+      }
+      expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
 
@@ -5949,9 +6019,91 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   for (const row of dynamicWords) {
     it(`refuses a dynamic word in each position after a modelled prefix: ${row.run.split("\n").pop()}`, () => {
       expectRefused(row.run, /cannot establish the npm ci directory/);
-      expect(bashArgv(row.run)).toBe(row.argv);
+      expect(stubSudoEscapes(row.run)).toEqual([]);
+      const bashRow = runBashRow(row.run);
+      if (/\bsudo\b/.test(row.run)) {
+        expect(bashRow.sudoInvoked).toBe(true);
+        expect(bashRow.status).toBe(1);
+      }
+      expect(bashRow.argv).toBe(row.argv);
     }, 10_000);
   }
+
+  // The checker's refusal messages, quoted from stubSudoEscapes.
+  const pathLine1 = "line 1 changes or reads PATH, which the stub sudo depends on";
+  const byPath = "names a privilege binary by path, which bypasses the stub";
+  const notBareLine1 = "line 1 is neither a NAME=value assignment nor a bare sudo command without a shell operator";
+  const uses = (word: string) => `uses ${word}, which the stub does not cover`;
+  const backslashNewline = "contains a backslash-newline, which could join or split a PATH or privilege word";
+  it.each([
+    ["PATH=/usr/bin:/bin sudo -Z npm ci", [pathLine1, notBareLine1]],
+    ["env PATH=/x sudo npm ci", [pathLine1, notBareLine1]],
+    ["/usr/bin/sudo npm ci", [byPath, notBareLine1]],
+    ["doas npm ci", [uses("doas"), notBareLine1]],
+    ["env -i sudo npm ci", [notBareLine1]],
+    ["command -p sudo npm ci", [notBareLine1]],
+    // A shell operator on a sudo line or a NAME=value line.
+    ["sudo -Z npm ci; echo ok", [notBareLine1]],
+    ["sudo -Z npm ci && echo ok", [notBareLine1]],
+    ["sudo -Z npm ci | cat", [notBareLine1]],
+    ["sudo -Z npm ci $(echo x)", [notBareLine1]],
+    ["sudo -Z npm ci > /dev/null", [notBareLine1]],
+    ["A=1; sudo -Z npm ci", [notBareLine1]],
+    ["A=$(id)\nsudo -Z npm ci", [notBareLine1]],
+    ["A=1;id\nsudo -Z npm ci", [notBareLine1]],
+    // Quotes and backslashes inside a word are dropped before matching.
+    ['/usr/bin/su"do" npm ci', [byPath, notBareLine1]],
+    ["env -i su\\do npm ci", [notBareLine1]],
+    ['d"oas" npm ci', [uses("doas"), notBareLine1]],
+    ["env -i s'udo' npm ci", [notBareLine1]],
+    ["/usr/bin/s'udo' npm ci", [byPath, notBareLine1]],
+    // A row containing a backslash-newline is refused outright: the check does
+    // not emulate how bash joins or keeps it.
+    ["/usr/bin/sud\\\no npm ci", [backslashNewline]],
+    ["PA\\\nTH=/usr/bin sudo -Z npm ci", [backslashNewline]],
+    ["echo a\\\\\ndoas npm ci", [backslashNewline]],
+    ["# a\\\ndoas npm ci", [backslashNewline]],
+    ["# a\\\nsudoedit -u nobody /tmp/x", [backslashNewline]],
+    ["# a\\\nPATH=/usr/bin\n# a\\\nsudo -Z npm ci", [backslashNewline]],
+    ["# a\\\nPA\\\nTH=/usr/bin\n# a\\\nsu\\\ndo -Z npm ci", [backslashNewline]],
+    [": 'x\\\n'; sudo -Z npm ci", [backslashNewline]],
+    // The other privilege commands, bare and by path.
+    ["pkexec npm ci", [uses("pkexec"), notBareLine1]],
+    ["su root -c 'npm ci'", [uses("su"), notBareLine1]],
+    ["/usr/bin/pkexec npm ci", [byPath, uses("pkexec"), notBareLine1]],
+    ["/bin/su -c npm", [byPath, uses("su"), notBareLine1]],
+    ["sudoedit -u nobody /tmp/x", [uses("sudoedit"), notBareLine1]],
+    ["/usr/bin/sudoedit -u nobody /tmp/x", [byPath, uses("sudoedit"), notBareLine1]],
+    // A row that changes or reads PATH, with or without a literal privilege word.
+    ["PATH=/usr/bin:/bin\nA=s\nB=udo\n$A$B -n npm ci", [pathLine1]],
+    ["export PATH=/usr/bin", [pathLine1]],
+    ["PATH=$PATH:/x", [pathLine1]],
+    ['echo "$PATH"', [pathLine1]],
+    ["unset PATH", [pathLine1]],
+  ])("refuses a row that could escape the stub sudo from its text alone: %s", (run, reasons) => {
+    expect(stubSudoEscapes(run)).toEqual(reasons);
+  });
+
+  it.each([": sudo", "echo sudo", "#x\\\n: sudo"])("runBashRow refuses a row stubSudoEscapes rejects, before it spawns bash: %s", (command) => {
+    const probeDir = mkdtempSync(join(tmpdir(), "stub-escape-probe-"));
+    try {
+      // Harmless if bash ran it: no privilege word in command position. The
+      // marker is the evidence that bash ran the row.
+      const marker = join(probeDir, "row-ran");
+      const run = `${command} > "${marker}"`;
+      expect(stubSudoEscapes(run)).not.toEqual([]);
+      expect(() => runBashRow(run)).toThrow(/refusing to run a row that could escape the stub sudo/);
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(probeDir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it("passes every row of the statics and dynamic-word bash tables", () => {
+    for (const row of [...statics, ...dynamicWords]) {
+      expect({ run: row.run, escapes: stubSudoEscapes(row.run) }).toEqual({ run: row.run, escapes: [] });
+    }
+  });
 
   const bashWords = [
     String.raw`'en\v'`,
