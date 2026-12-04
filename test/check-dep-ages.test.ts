@@ -5844,20 +5844,21 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
 
   /**
    * Authoring-time check over a bash-run row's text, before bash is spawned. The
-   * stub sudo works through PATH, so no row may change or read PATH. A row that
-   * names a privilege command (sudo, sudoedit, doas, pkexec or su; other
-   * privilege programs are not covered) must also reach the stub, so it may not
-   * name a privilege binary by path or use a privilege command other than sudo,
-   * and each line must be a NAME=value assignment or a bare sudo command with no
-   * shell operator, so no wrapper (env -i, command -p, a login shell) can
-   * resolve sudo elsewhere. Backslash-newline pairs are joined first, as bash
-   * joins them (an escaped backslash before a newline is not a pair), then
-   * quotes and backslashes are dropped before matching; a PATH name or a
-   * privilege word spelled dynamically is not seen. Returns the refusal
-   * reasons, empty when the row may run.
+   * stub sudo works through PATH, so the check refuses a row whose text names
+   * PATH. A row that names a privilege command (sudo, sudoedit, doas, pkexec or
+   * su) is refused unless sudo is its only privilege word, it names no privilege
+   * binary by path, and each line is a NAME=value assignment or a bare sudo
+   * command with no shell operator. A row containing a backslash-newline is
+   * refused outright; otherwise quotes and backslashes are dropped before
+   * matching. Returns the refusal reasons, empty when the row may run. It is an
+   * authoring-time guard over this repository's workflow text, not a sandbox: a
+   * PATH name or privilege word spelled dynamically or through ANSI-C `$'...'`
+   * quoting (which is not decoded), and privilege programs not listed, are not
+   * seen.
    */
   function stubSudoEscapes(run: string): string[] {
-    const text = run.replace(/(?<!\\)((?:\\\\)*)\\\n/g, "$1").replace(/["'\\]/g, "");
+    if (run.includes("\\\n")) return ["contains a backslash-newline, which could join or split a PATH or privilege word"];
+    const text = run.replace(/["'\\]/g, "");
     const lines = text.split("\n");
     const reasons: string[] = [];
     lines.forEach((line, index) => {
@@ -5879,8 +5880,9 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   /**
    * Run the row under real bash with stub npm and sudo on PATH. The sudo stub
    * records that it ran and exits 1 without executing anything, so a sudo row
-   * never reaches the real sudo, which needs no password on a CI runner and,
-   * depending on its configuration, could run a real npm as another user.
+   * that resolves to the stub runs nothing; rows the check refuses are never
+   * spawned. The real sudo needs no password on a CI runner and, depending on
+   * its configuration, could run a real npm as another user.
    */
   function runBashRow(run: string, timeout = 5_000): BashRowResult {
     const escapes = stubSudoEscapes(run);
@@ -6032,6 +6034,7 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   const byPath = "names a privilege binary by path, which bypasses the stub";
   const notBareLine1 = "line 1 is neither a NAME=value assignment nor a bare sudo command without a shell operator";
   const uses = (word: string) => `uses ${word}, which the stub does not cover`;
+  const backslashNewline = "contains a backslash-newline, which could join or split a PATH or privilege word";
   it.each([
     ["PATH=/usr/bin:/bin sudo -Z npm ci", [pathLine1, notBareLine1]],
     ["env PATH=/x sudo npm ci", [pathLine1, notBareLine1]],
@@ -6054,11 +6057,16 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     ['d"oas" npm ci', [uses("doas"), notBareLine1]],
     ["env -i s'udo' npm ci", [notBareLine1]],
     ["/usr/bin/s'udo' npm ci", [byPath, notBareLine1]],
-    // A backslash-newline pair is joined first, as bash joins it; an escaped
-    // backslash before a newline is not a pair, so the next line stays a line.
-    ["/usr/bin/sud\\\no npm ci", [byPath, notBareLine1]],
-    ["PA\\\nTH=/usr/bin sudo -Z npm ci", [pathLine1, notBareLine1]],
-    ["echo a\\\\\ndoas npm ci", [uses("doas"), notBareLine1, "line 2 is neither a NAME=value assignment nor a bare sudo command without a shell operator"]],
+    // A row containing a backslash-newline is refused outright: the check does
+    // not emulate how bash joins or keeps it.
+    ["/usr/bin/sud\\\no npm ci", [backslashNewline]],
+    ["PA\\\nTH=/usr/bin sudo -Z npm ci", [backslashNewline]],
+    ["echo a\\\\\ndoas npm ci", [backslashNewline]],
+    ["# a\\\ndoas npm ci", [backslashNewline]],
+    ["# a\\\nsudoedit -u nobody /tmp/x", [backslashNewline]],
+    ["# a\\\nPATH=/usr/bin\n# a\\\nsudo -Z npm ci", [backslashNewline]],
+    ["# a\\\nPA\\\nTH=/usr/bin\n# a\\\nsu\\\ndo -Z npm ci", [backslashNewline]],
+    [": 'x\\\n'; sudo -Z npm ci", [backslashNewline]],
     // The other privilege commands, bare and by path.
     ["pkexec npm ci", [uses("pkexec"), notBareLine1]],
     ["su root -c 'npm ci'", [uses("su"), notBareLine1]],
@@ -6076,7 +6084,7 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     expect(stubSudoEscapes(run)).toEqual(reasons);
   });
 
-  it.each([": sudo", "echo sudo"])("runBashRow refuses a row stubSudoEscapes rejects, before it spawns bash: %s", (command) => {
+  it.each([": sudo", "echo sudo", "#x\\\n: sudo"])("runBashRow refuses a row stubSudoEscapes rejects, before it spawns bash: %s", (command) => {
     const probeDir = mkdtempSync(join(tmpdir(), "stub-escape-probe-"));
     try {
       // Harmless if bash ran it: no privilege word in command position. The
