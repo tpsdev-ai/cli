@@ -2857,7 +2857,7 @@ describe("the workflow guard follows invoked scripts and local composite actions
       for (const entry of report.unresolved) unresolved.add(entry);
     }
     expect(installs).toBe(5);
-    expect(followed.size).toBe(30);
+    expect(followed.size).toBe(31);
     const allowed = new Set(
       UNRESOLVED_INVOCATION_ALLOWLIST.map((entry) => `${entry.script} (line ${entry.line}): ${entry.token}`),
     );
@@ -2866,6 +2866,7 @@ describe("the workflow guard follows invoked scripts and local composite actions
     for (const expected of [
       "scripts/prefetch-socket-firewall.sh",
       "scripts/check-dep-ages.mjs",
+      "scripts/audit-lockfiles.mjs",
       "scripts/npm-ci-tracked-lock.sh",
       "scripts/heartbeat-real-openclaw-lane.mjs",
       "scripts/test-promote-latest.sh",

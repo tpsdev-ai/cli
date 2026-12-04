@@ -45,7 +45,7 @@ jobs:
           firewall-version: "1.15.4"
       - run: sfw bun install --frozen-lockfile
       - name: Check for known vulnerabilities
-        run: bun audit
+        run: bun scripts/audit-lockfiles.mjs --ci
 
   notify:
     name: Report audit failure
