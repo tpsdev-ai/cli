@@ -123,8 +123,9 @@ export function collectBunRecords(lock) {
 }
 
 /**
- * The non-local records (every versioned entry that is neither a link nor a
- * local `file:`-style record; their origin is not checked), local records and
+ * The non-local records (every versioned non-root entry that is neither a link,
+ * `link: true`, nor a local record, a `resolved` value starting `workspace:`,
+ * `file:` or `link:`; their origin is not checked), local records and
  * package count in a v2/v3 package-lock.json. The package count is every non-root `packages` entry,
  * including links: that is the number npm's report counts as dependencies.
  *
