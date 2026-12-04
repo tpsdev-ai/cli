@@ -46,8 +46,9 @@ function hyphenRangeStandsAlone(part) {
 }
 
 /**
- * Whether a string is in the gate's supported strict subset of npm semver
- * ranges. Some ranges npm accepts, such as `1.2` and `*`, are refused by design.
+ * Whether a string follows the gate's comparator grammar over complete
+ * strict-semver versions. Some ranges npm accepts, such as `1.2` and `*`, are
+ * refused by design, and the grammar does not apply npm's numeric limits.
  */
 export function isValidRange(range) {
   if (typeof range !== "string") return false;
