@@ -26,6 +26,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseAuditExceptions } from "../scripts/lib/check-dep-ages-collect.mjs";
+import { isValidRange, satisfies } from "../scripts/lib/audit-lockfiles-lib.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 const GATE = join(REPO, "scripts", "audit-lockfiles.mjs");
@@ -344,6 +345,20 @@ describe("the exceptions parser's documented rules", () => {
   });
 });
 
+describe("the range helpers", () => {
+  it("satisfies refuses a loose prerelease and an unparseable range, and matches a strict range", () => {
+    expect(satisfies("8.21.3", ">=1.2.3-01")).toBe(false);
+    expect(satisfies("8.21.3", "not-a-range")).toBe(false);
+    expect(satisfies("8.21.3", ">=8.0.0 <8.23.0")).toBe(true);
+  });
+
+  it("isValidRange refuses partial and wildcard comparators", () => {
+    for (const range of ["1.2", ">=8.0", "*", "8.x"]) {
+      expect(isValidRange(range), range).toBe(false);
+    }
+  });
+});
+
 describe("the gate on a bun.lock", () => {
   it("exits 0 for a clean lock", async () => {
     const root = bunFixture("bun-clean", { dependencies: { ws: "8.23.0" } });
@@ -481,6 +496,62 @@ describe("the gate on a bun.lock", () => {
     expect(result.output).toContain("unreadable range");
   }, T);
 
+  it("refuses a partial comparator range", async () => {
+    const root = bunFixture("bun-partial-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "1.2",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses a partial comparator range with an operator", async () => {
+    const root = bunFixture("bun-partial-comparator-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: ">=8.0",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses a wildcard comparator range", async () => {
+    const root = bunFixture("bun-wildcard-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "*",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
+  it("refuses an x-range comparator", async () => {
+    const root = bunFixture("bun-x-range", { dependencies: { ws: "8.21.3" } });
+    const result = await runWithBunReport(root, {
+      ws: [
+        {
+          url: "https://github.com/advisories/GHSA-37g9-w4hg-h9qr",
+          vulnerable_versions: "8.x",
+        },
+      ],
+    });
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("unreadable range");
+  }, T);
+
   it("refuses a record whose version is not strict semver", async () => {
     const root = caseRoot("bun-invalid-version");
     write(root, "plugins/x/package.json", `${JSON.stringify(packageJson({ x: "1.2.3" }), null, 2)}\n`);
@@ -571,6 +642,25 @@ describe("the gate on a bun.lock", () => {
     const output = stdout + stderr;
     expect(exit, output).toBe(0);
     expect(output).toContain("Auditing plugins/x/bun.lock");
+  }, T);
+});
+
+describe("the gate's discovery and read refusals", () => {
+  it("refuses when git ls-files fails", async () => {
+    const root = caseRoot("git-discovery-failure");
+    writeExceptions(root);
+    const result = await runGate(root);
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("audit-lockfiles: git ls-files exited");
+  }, T);
+
+  it("refuses a tracked lockfile that is missing from the working tree", async () => {
+    const root = npmFixture("unreadable-tracked-lock", { dependencies: { ws: "8.21.3" } });
+    rmSync(join(root, "plugins/x/package-lock.json"));
+    const result = await runGate(root);
+    expect(result.exit, result.output).toBe(2);
+    expect(result.output).toContain("audit-lockfiles: cannot read plugins/x/package-lock.json");
+    expect(result.output).toContain("): ENOENT");
   }, T);
 });
 
