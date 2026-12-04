@@ -1,0 +1,1 @@
+- **Operators can set `agentId` in the pulse config to choose `tps pulse`'s signing principal.** It defaults to `pulse`, unchanged for existing installs.
