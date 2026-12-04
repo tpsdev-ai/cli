@@ -618,6 +618,26 @@ describe("relay handoff under the record lock (cli#1092)", () => {
     },
     CASE_TIMEOUT_MS,
   );
+
+  test(
+    "a non-directory lock root is refused by stop without signalling or changing the record",
+    () => {
+      const child = spawnSleep();
+      const original = record(child.pid, processStartToken(child.pid));
+      writeFileSync(relayPid, original);
+      const lockRoot = relayPidLockRoot();
+      writeFileSync(lockRoot, "");
+
+      const stopped = runCli(["mail", "relay", "stop"]);
+
+      expect(stopped.status).not.toBe(0);
+      expect(stopped.stderr).toContain(`lock root ${lockRoot} is not a directory`);
+      expect(stopped.stderr).toContain(`Remove ${lockRoot}`);
+      expect(readFileSync(relayPid, "utf8")).toBe(original);
+      expect(relayChildExitState(child.pid, child.exitCode, child.signalCode)).toBe("alive");
+    },
+    CASE_TIMEOUT_MS,
+  );
 });
 
 /** `kill(1, 0)` is refused with EPERM for an unprivileged caller; elsewhere
