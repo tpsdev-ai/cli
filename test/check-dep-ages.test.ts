@@ -5845,24 +5845,27 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
   /**
    * Authoring-time check over a bash-run row's text, before bash is spawned. The
    * stub sudo works through PATH, so no row may change or read PATH. A row that
-   * names a privilege command must also reach the stub, so it may not name a
-   * privilege binary by path or use a privilege command other than sudo, and
-   * each line must be a NAME=value assignment or a bare sudo command with no
+   * names a privilege command (sudo, sudoedit, doas, pkexec or su; other
+   * privilege programs are not covered) must also reach the stub, so it may not
+   * name a privilege binary by path or use a privilege command other than sudo,
+   * and each line must be a NAME=value assignment or a bare sudo command with no
    * shell operator, so no wrapper (env -i, command -p, a login shell) can
-   * resolve sudo elsewhere. Quotes and backslashes are dropped before matching;
-   * a PATH name or a privilege word spelled dynamically is not seen. Returns the
-   * refusal reasons, empty when the row may run.
+   * resolve sudo elsewhere. Backslash-newline pairs are joined first, as bash
+   * joins them (an escaped backslash before a newline is not a pair), then
+   * quotes and backslashes are dropped before matching; a PATH name or a
+   * privilege word spelled dynamically is not seen. Returns the refusal
+   * reasons, empty when the row may run.
    */
   function stubSudoEscapes(run: string): string[] {
-    const text = run.replace(/["'\\]/g, "");
+    const text = run.replace(/(?<!\\)((?:\\\\)*)\\\n/g, "$1").replace(/["'\\]/g, "");
     const lines = text.split("\n");
     const reasons: string[] = [];
     lines.forEach((line, index) => {
       if (/\bPATH\b/.test(line)) reasons.push(`line ${index + 1} changes or reads PATH, which the stub sudo depends on`);
     });
-    const privileged = text.match(/\b(?:sudo|doas|pkexec|su)\b/gi);
+    const privileged = text.match(/\b(?:sudoedit|sudo|doas|pkexec|su)\b/gi);
     if (privileged === null) return reasons;
-    if (/\/(?:sudo|doas|pkexec|su)\b/i.test(text)) reasons.push("names a privilege binary by path, which bypasses the stub");
+    if (/\/(?:sudoedit|sudo|doas|pkexec|su)\b/i.test(text)) reasons.push("names a privilege binary by path, which bypasses the stub");
     for (const word of new Set(privileged)) {
       if (word !== "sudo") reasons.push(`uses ${word}, which the stub does not cover`);
     }
@@ -6043,19 +6046,32 @@ describe("the workflow guard refuses unmodelled env, sudo, exec and xargs option
     ["sudo -Z npm ci $(echo x)", [notBareLine1]],
     ["sudo -Z npm ci > /dev/null", [notBareLine1]],
     ["A=1; sudo -Z npm ci", [notBareLine1]],
+    ["A=$(id)\nsudo -Z npm ci", [notBareLine1]],
+    ["A=1;id\nsudo -Z npm ci", [notBareLine1]],
     // Quotes and backslashes inside a word are dropped before matching.
     ['/usr/bin/su"do" npm ci', [byPath, notBareLine1]],
     ["env -i su\\do npm ci", [notBareLine1]],
     ['d"oas" npm ci', [uses("doas"), notBareLine1]],
+    ["env -i s'udo' npm ci", [notBareLine1]],
+    ["/usr/bin/s'udo' npm ci", [byPath, notBareLine1]],
+    // A backslash-newline pair is joined first, as bash joins it; an escaped
+    // backslash before a newline is not a pair, so the next line stays a line.
+    ["/usr/bin/sud\\\no npm ci", [byPath, notBareLine1]],
+    ["PA\\\nTH=/usr/bin sudo -Z npm ci", [pathLine1, notBareLine1]],
+    ["echo a\\\\\ndoas npm ci", [uses("doas"), notBareLine1, "line 2 is neither a NAME=value assignment nor a bare sudo command without a shell operator"]],
     // The other privilege commands, bare and by path.
     ["pkexec npm ci", [uses("pkexec"), notBareLine1]],
     ["su root -c 'npm ci'", [uses("su"), notBareLine1]],
     ["/usr/bin/pkexec npm ci", [byPath, uses("pkexec"), notBareLine1]],
     ["/bin/su -c npm", [byPath, uses("su"), notBareLine1]],
+    ["sudoedit -u nobody /tmp/x", [uses("sudoedit"), notBareLine1]],
+    ["/usr/bin/sudoedit -u nobody /tmp/x", [byPath, uses("sudoedit"), notBareLine1]],
     // A row that changes or reads PATH, with or without a literal privilege word.
     ["PATH=/usr/bin:/bin\nA=s\nB=udo\n$A$B -n npm ci", [pathLine1]],
     ["export PATH=/usr/bin", [pathLine1]],
     ["PATH=$PATH:/x", [pathLine1]],
+    ['echo "$PATH"', [pathLine1]],
+    ["unset PATH", [pathLine1]],
   ])("refuses a row that could escape the stub sudo from its text alone: %s", (run, reasons) => {
     expect(stubSudoEscapes(run)).toEqual(reasons);
   });
