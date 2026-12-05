@@ -11,7 +11,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createFlairClient } from "../utils/flair-client.js";
-import { gcMessages } from "../utils/mail.js";
+import { assertValidAgentId, gcMessages } from "../utils/mail.js";
 import { sendSignedMail } from "../utils/mail-producer.js";
 import { createMailVerifyClient } from "../utils/mail-verify.js";
 import { homeDir } from "../utils/home.js";
@@ -129,6 +129,13 @@ export function resolveAgentId(config: PulseConfig): string {
   if (typeof config.agentId !== "string" || !config.agentId.trim()) {
     throw new Error(
       "pulse: invalid agentId (signing agent) — set \"agentId\" in ~/.tps/pulse/config.json",
+    );
+  }
+  try {
+    assertValidAgentId(config.agentId);
+  } catch {
+    throw new Error(
+      `pulse: invalid agentId (signing agent) "${config.agentId}" — the mail sender refuses it; set "agentId" in ~/.tps/pulse/config.json to letters, digits, underscores and hyphens only`,
     );
   }
   return config.agentId;

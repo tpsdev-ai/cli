@@ -117,7 +117,7 @@ export class RelayedRecordInvalidError extends Error {
   }
 }
 
-function assertValidAgentId(agent: string): void {
+export function assertValidAgentId(agent: string): void {
   const safe = sanitizeIdentifier(agent);
   if (!agent || safe !== agent) {
     throw new Error(`Invalid agent id: ${agent}`);

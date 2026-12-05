@@ -282,7 +282,7 @@ describe("configured agentId refusals", () => {
     });
   }
 
-  test("a missing flint key is refused by every entry point", async () => {
+  test("a missing flint key is refused by start, pollOnce, handleTransition and checkReminders with the default mail sender", async () => {
     writeKey("pulse", 0x61);
     const expected = /missing flint signing key.*tps agent create --id flint/;
     const state = emptyState();
@@ -291,6 +291,25 @@ describe("configured agentId refusals", () => {
     expect(() => pollOnce(config(), state, (() => { throw new Error("must not poll"); }) as never, defaultMailSender)).toThrow(expected);
     expect(() => handleTransition("pr:example/repo#42", makeInstance(), "approved", config(), defaultMailSender)).toThrow(expected);
     expect(() => checkReminders(state, config(), defaultMailSender, {})).toThrow(expected);
+  });
+
+  test("an agentId the mail sender refuses (\"flint.ops\") is refused at startup, naming the file, the field and the allowed form", async () => {
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint.ops" })));
+
+    expect(() => loadConfig()).toThrow(/invalid agentId.*flint\.ops.*config\.json.*letters, digits, underscores and hyphens/);
+
+    let calls = 0;
+    await expect(
+      startPollLoop(makeConfig({ agentId: "flint.ops" }), emptyState(), {
+        runner: () => { calls++; throw new Error("must not poll"); },
+        sender: () => { calls++; },
+        publisher: async () => { calls++; },
+        setIntervalFn: (() => { calls++; }) as typeof setInterval,
+      }),
+    ).rejects.toThrow(/invalid agentId.*flint\.ops/);
+    expect(calls).toBe(0);
+    expect(existsSync(mailDir)).toBe(false);
   });
 
   test("an unregistered flint is refused as unknown_agent", async () => {

@@ -1,1 +1,1 @@
-- **Operators can set `agentId` in the pulse config to choose `tps pulse`'s signing principal.** It defaults to `pulse`, unchanged for existing installs.
+- **Operators can set `agentId` in the pulse config to choose `tps pulse`'s signing principal.** It defaults to `pulse`, unchanged for existing installs. An `agentId` the mail sender would rewrite (for example one with a dot) is refused at startup, naming the config file, the field and the allowed form.
