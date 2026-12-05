@@ -5,19 +5,18 @@ import { tmpdir } from "node:os";
 import * as ed from "@noble/ed25519";
 import { verifyEnvelope } from "@tpsdev-ai/agent";
 import { createMailVerifyClient } from "../src/utils/mail-verify.js";
-import { createPatchShared } from "./helpers/patch-shared.js";
-import { startUnverifiedFetchFlair } from "./helpers/fetch-flair.js";
+import { installStubFlairFetch, pubkeyFromSeed } from "./helpers/stub-flair.js";
 import {
+  checkReminders,
   defaultMailSender,
   handleTransition,
   loadConfig,
+  pollOnce,
   startPollLoop,
   type PrInstance,
   type PulseConfig,
   type PulseState,
 } from "../src/commands/pulse.js";
-
-const patchShared = createPatchShared();
 
 function makeConfig(overrides: Partial<PulseConfig> = {}): PulseConfig {
   return {
@@ -93,23 +92,25 @@ async function verify(agentId: string, envelope: Record<string, unknown>, seed: 
   );
 }
 
-/** Run startPollLoop's identity preflight, recording the URLs and Authorization headers it sends. */
+/**
+ * Run startPollLoop's identity preflight against the shared stub Flair, which
+ * verifies each caller's signature and records the verified (path, caller)
+ * pairs it served.
+ */
 async function identityPreflight(config: PulseConfig, agentId: string, seed: Buffer) {
-  const urls: string[] = [];
-  const auth: string[] = [];
-  const restoreFetch = patchShared(globalThis, "fetch", (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
-    urls.push(url.pathname);
-    auth.push(String((init?.headers as Record<string, string> | undefined)?.Authorization));
-    if (url.pathname === `/Agent/${agentId}`) {
-      return Response.json({ id: agentId, name: agentId, publicKey: Buffer.from(ed.getPublicKey(seed)).toString("base64") });
-    }
-    return Response.json([]);
-  }) as typeof fetch);
+  const verified: Array<[string, string]> = [];
+  const stub = installStubFlairFetch({ [agentId]: seed }, (_req, url, caller) => {
+    verified.push([url.pathname, caller]);
+    return undefined;
+  });
+  const state = emptyState();
   const callbacks: Array<() => void> = [];
+  let polls = 0;
+  const sigintBefore = process.listeners("SIGINT");
+  const sigtermBefore = process.listeners("SIGTERM");
   try {
-    const running = startPollLoop(config, emptyState(), {
-      runner: () => ({ status: 0, stdout: "[]", stderr: "" }) as never,
+    const running = startPollLoop(config, state, {
+      runner: () => { polls++; return { status: 0, stdout: "[]", stderr: "" } as never; },
       setIntervalFn: ((fn: () => void) => { callbacks.push(fn); return callbacks.length; }) as typeof setInterval,
       clearIntervalFn: (() => {}) as typeof clearInterval,
     });
@@ -118,9 +119,15 @@ async function identityPreflight(config: PulseConfig, agentId: string, seed: Buf
     process.emit("SIGTERM");
     await running;
   } finally {
-    restoreFetch();
+    stub.stop();
+    for (const listener of process.listeners("SIGINT")) {
+      if (!sigintBefore.includes(listener)) process.removeListener("SIGINT", listener);
+    }
+    for (const listener of process.listeners("SIGTERM")) {
+      if (!sigtermBefore.includes(listener)) process.removeListener("SIGTERM", listener);
+    }
   }
-  return { urls, auth };
+  return { verified, state, polls };
 }
 
 describe("pulse signing principal from config", () => {
@@ -132,27 +139,76 @@ describe("pulse signing principal from config", () => {
     const envelopes = sentEnvelopes("merger");
     expect(envelopes[0]?.from).toBe("pulse");
     expect(envelopes).toHaveLength(1);
-    const flair = startUnverifiedFetchFlair({ pulse: seed });
+    const flair = installStubFlairFetch({ pulse: seed });
     try {
       expect(await verify("pulse", envelopes[0]!, seed)).toEqual({ ok: true });
     } finally {
       flair.stop();
     }
 
-    const { urls, auth } = await identityPreflight(config, "pulse", seed);
-    expect(urls).toContain("/Agent/pulse");
-    expect(auth.some((h) => h.startsWith("TPS-Ed25519 pulse:"))).toBe(true);
+    const preflight = await identityPreflight(config, "pulse", seed);
+    expect(preflight.verified).toContainEqual(["/Agent/pulse", "pulse"]);
+    expect(preflight.verified.some(([path]) => path === "/Agent/flint")).toBe(false);
+    expect(preflight.polls).toBe(1);
+    expect(preflight.state.lastPollAt).not.toBe("");
   });
 
-  test("agentId flint drives the key lookup, identity check and sender, and verifies", async () => {
+  test("pollOnce and checkReminders use the configured principal", async () => {
     const seed = writeKey("flint", 0x62);
     const config = makeConfig({ agentId: "flint" });
+
+    let polls = 0;
+    const state = emptyState();
+    pollOnce(
+      config,
+      state,
+      (() => { polls++; return { status: 0, stdout: "[]", stderr: "" } as never; }) as never,
+      defaultMailSender,
+    );
+    expect(polls).toBe(1);
+    expect(state.lastPollAt).not.toBe("");
+
+    const now = new Date();
+    const key = "pr:example/repo#42";
+    state.instances[key] = {
+      state: "reviewing",
+      prNumber: 42,
+      repo: "example/repo",
+      title: "Agent id test",
+      reviewRequestedAt: new Date(now.getTime() - 1500).toISOString(),
+      history: [],
+    } as unknown as PrInstance;
+    checkReminders(state, config, defaultMailSender, { [key]: ["reviewer"] }, now);
+    const reminders = sentEnvelopes("reviewer");
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]?.from).toBe("flint");
+    const flair = installStubFlairFetch({ flint: seed });
+    try {
+      expect(await verify("flint", reminders[0]!, seed)).toEqual({ ok: true });
+    } finally {
+      flair.stop();
+    }
+
+    const preflight = await identityPreflight(config, "flint", seed);
+    expect(preflight.polls).toBe(1);
+    expect(preflight.state.lastPollAt).not.toBe("");
+    expect(preflight.verified).toContainEqual(["/Agent/flint", "flint"]);
+  });
+
+  test("loadConfig reads a valid agentId from disk and it drives the sender, poll, reminders and identity check", async () => {
+    const seed = writeKey("flint", 0x62);
+    writeKey("pulse", 0x61);
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint" })));
+
+    const config = loadConfig();
+    expect(config.agentId).toBe("flint");
 
     handleTransition("pr:example/repo#42", makeInstance(), "approved", config, defaultMailSender);
     const envelopes = sentEnvelopes("merger");
     expect(envelopes[0]?.from).toBe("flint");
     expect(envelopes).toHaveLength(1);
-    const flair = startUnverifiedFetchFlair({ flint: seed });
+    const flair = installStubFlairFetch({ flint: seed });
     try {
       expect(await verify("flint", envelopes[0]!, seed)).toEqual({ ok: true });
     } finally {
@@ -160,10 +216,36 @@ describe("pulse signing principal from config", () => {
     }
     expect(await verifyEnvelope(envelopes[0]!, { getAgent: async () => ({ publicKey: Buffer.from(ed.getPublicKey(Buffer.alloc(32, 0x61))) }) })).toMatchObject({ ok: false });
 
-    const { urls, auth } = await identityPreflight(config, "flint", seed);
-    expect(urls).toContain("/Agent/flint");
-    expect(urls).not.toContain("/Agent/pulse");
-    expect(auth.some((h) => h.startsWith("TPS-Ed25519 flint:"))).toBe(true);
+    let polls = 0;
+    const state = emptyState();
+    pollOnce(
+      config,
+      state,
+      (() => { polls++; return { status: 0, stdout: "[]", stderr: "" } as never; }) as never,
+      defaultMailSender,
+    );
+    expect(polls).toBe(1);
+    expect(state.lastPollAt).not.toBe("");
+
+    const now = new Date();
+    const key = "pr:example/repo#42";
+    state.instances[key] = {
+      state: "reviewing",
+      prNumber: 42,
+      repo: "example/repo",
+      title: "Agent id test",
+      reviewRequestedAt: new Date(now.getTime() - 1500).toISOString(),
+      history: [],
+    } as unknown as PrInstance;
+    checkReminders(state, config, defaultMailSender, { [key]: ["reviewer"] }, now);
+    const reminders = sentEnvelopes("reviewer");
+    expect(reminders).toHaveLength(1);
+    expect(reminders[0]?.from).toBe("flint");
+
+    const preflight = await identityPreflight(config, "flint", seed);
+    expect(preflight.polls).toBe(1);
+    expect(preflight.state.lastPollAt).not.toBe("");
+    expect(preflight.verified).toContainEqual(["/Agent/flint", "flint"]);
   });
 
   for (const value of ["", 5] as const) {
@@ -188,4 +270,72 @@ describe("pulse signing principal from config", () => {
       expect(existsSync(join(root, ".tps", "pulse", "state.json"))).toBe(false);
     });
   }
+});
+
+describe("configured agentId refusals", () => {
+  const config = () => makeConfig({ agentId: "flint" });
+
+  function start(): Promise<void> {
+    return startPollLoop(config(), emptyState(), {
+      runner: () => { throw new Error("must not poll"); },
+      setIntervalFn: (() => { throw new Error("must not schedule"); }) as typeof setInterval,
+    });
+  }
+
+  test("a missing flint key is refused by every entry point", async () => {
+    writeKey("pulse", 0x61);
+    const expected = /missing flint signing key.*tps agent create --id flint/;
+    const state = emptyState();
+
+    await expect(start()).rejects.toThrow(expected);
+    expect(() => pollOnce(config(), state, (() => { throw new Error("must not poll"); }) as never, defaultMailSender)).toThrow(expected);
+    expect(() => handleTransition("pr:example/repo#42", makeInstance(), "approved", config(), defaultMailSender)).toThrow(expected);
+    expect(() => checkReminders(state, config(), defaultMailSender, {})).toThrow(expected);
+  });
+
+  test("an unregistered flint is refused as unknown_agent", async () => {
+    writeKey("flint", 0x62);
+    const flair = installStubFlairFetch({ pulse: Buffer.alloc(32, 0x61) });
+    try {
+      await expect(start()).rejects.toThrow(/unknown_agent.*--id flint/);
+    } finally {
+      flair.stop();
+    }
+  });
+
+  test("a 404 principal record is refused as not registered", async () => {
+    writeKey("flint", 0x62);
+    const flair = installStubFlairFetch({ flint: Buffer.alloc(32, 0x62) }, (req, url) =>
+      req.method === "GET" && url.pathname === "/Agent/flint" ? new Response("not found", { status: 404 }) : undefined,
+    );
+    try {
+      await expect(start()).rejects.toThrow(/flint is not registered in Flair.*--id flint/);
+    } finally {
+      flair.stop();
+    }
+  });
+
+  test("a flint key that does not match its Flair key is refused as invalid_signature", async () => {
+    writeKey("flint", 0x62);
+    const flair = installStubFlairFetch({ flint: Buffer.alloc(32, 0x63) });
+    try {
+      await expect(start()).rejects.toThrow(/invalid_signature.*--id flint/);
+    } finally {
+      flair.stop();
+    }
+  });
+
+  test("a mismatched public key response is refused as a signing-key mismatch", async () => {
+    writeKey("flint", 0x62);
+    const flair = installStubFlairFetch({ flint: Buffer.alloc(32, 0x62) }, (req, url) =>
+      req.method === "GET" && url.pathname === "/Agent/flint"
+        ? Response.json({ id: "flint", name: "flint", publicKey: pubkeyFromSeed(Buffer.alloc(32, 0x63)).toString("base64") })
+        : undefined,
+    );
+    try {
+      await expect(start()).rejects.toThrow(/flint signing key does not match its Flair public key.*--id flint/);
+    } finally {
+      flair.stop();
+    }
+  });
 });

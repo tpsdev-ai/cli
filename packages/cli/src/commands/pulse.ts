@@ -65,7 +65,7 @@ export interface PulseConfig {
    *  refuses to poll rather than act as a hardcoded agent. */
   ghAgent?: string;
   pruneAfterDays: number;
-  /** Mail and Flair identity pulse signs as. Unset ⇒ the default principal. */
+  /** Mail signing principal and startup Flair identity-check principal (Flair event publishing uses `flairAgentId`). Unset ⇒ the default principal. */
   agentId?: string;
   flairUrl?: string;
   flairAgentId?: string;
