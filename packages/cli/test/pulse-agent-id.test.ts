@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import * as ed from "@noble/ed25519";
 import { verifyEnvelope } from "@tpsdev-ai/agent";
 import { createMailVerifyClient } from "../src/utils/mail-verify.js";
+import { createPatchShared } from "./helpers/patch-shared.js";
 import { startUnverifiedFetchFlair } from "./helpers/fetch-flair.js";
 import {
   defaultMailSender,
@@ -15,6 +16,8 @@ import {
   type PulseConfig,
   type PulseState,
 } from "../src/commands/pulse.js";
+
+const patchShared = createPatchShared();
 
 function makeConfig(overrides: Partial<PulseConfig> = {}): PulseConfig {
   return {
@@ -94,8 +97,7 @@ async function verify(agentId: string, envelope: Record<string, unknown>, seed: 
 async function identityPreflight(config: PulseConfig, agentId: string, seed: Buffer) {
   const urls: string[] = [];
   const auth: string[] = [];
-  const previous = globalThis.fetch;
-  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  const restoreFetch = patchShared(globalThis, "fetch", (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(typeof input === "string" || input instanceof URL ? String(input) : input.url);
     urls.push(url.pathname);
     auth.push(String((init?.headers as Record<string, string> | undefined)?.Authorization));
@@ -103,7 +105,7 @@ async function identityPreflight(config: PulseConfig, agentId: string, seed: Buf
       return Response.json({ id: agentId, name: agentId, publicKey: Buffer.from(ed.getPublicKey(seed)).toString("base64") });
     }
     return Response.json([]);
-  }) as typeof fetch;
+  }) as typeof fetch);
   const callbacks: Array<() => void> = [];
   try {
     const running = startPollLoop(config, emptyState(), {
@@ -116,7 +118,7 @@ async function identityPreflight(config: PulseConfig, agentId: string, seed: Buf
     process.emit("SIGTERM");
     await running;
   } finally {
-    globalThis.fetch = previous;
+    restoreFetch();
   }
   return { urls, auth };
 }
