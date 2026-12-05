@@ -11,7 +11,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createFlairClient } from "../utils/flair-client.js";
-import { gcMessages } from "../utils/mail.js";
+import { assertValidAgentId, gcMessages } from "../utils/mail.js";
 import { sendSignedMail } from "../utils/mail-producer.js";
 import { createMailVerifyClient } from "../utils/mail-verify.js";
 import { homeDir } from "../utils/home.js";
@@ -65,6 +65,8 @@ export interface PulseConfig {
    *  refuses to poll rather than act as a hardcoded agent. */
   ghAgent?: string;
   pruneAfterDays: number;
+  /** Mail signing principal and startup Flair identity-check principal (Flair event publishing uses `flairAgentId`). Unset ⇒ the default principal. */
+  agentId?: string;
   flairUrl?: string;
   flairAgentId?: string;
   flairAgentKey?: string;
@@ -91,8 +93,7 @@ export type FlairPublisher = (
 // Defaults
 // ---------------------------------------------------------------------------
 
-/** pulse's own mail principal. pulse signs its notifications as itself and
- * never as another agent (cli#397). */
+/** pulse's mail principal when the config sets no `agentId`. */
 export const PULSE_AGENT_ID = "pulse";
 
 const DEFAULT_CONFIG: PulseConfig = {
@@ -122,6 +123,24 @@ function requireAuthor(config: PulseConfig): string {
   return config.author;
 }
 
+/** The configured signing principal, or the published default when unset. */
+export function resolveAgentId(config: PulseConfig): string {
+  if (config.agentId === undefined) return PULSE_AGENT_ID;
+  if (typeof config.agentId !== "string" || !config.agentId.trim()) {
+    throw new Error(
+      "pulse: invalid agentId (signing agent) — set \"agentId\" in ~/.tps/pulse/config.json",
+    );
+  }
+  try {
+    assertValidAgentId(config.agentId);
+  } catch {
+    throw new Error(
+      `pulse: invalid agentId (signing agent) "${config.agentId}" — the mail sender refuses it; set "agentId" in ~/.tps/pulse/config.json to 1-64 ASCII letters, digits, underscores and hyphens, with no hyphen first or last and no two hyphens in a row`,
+    );
+  }
+  return config.agentId;
+}
+
 function requireGhAgent(config: PulseConfig): string {
   if (typeof config.ghAgent !== "string" || !config.ghAgent.trim()) {
     throw new Error(
@@ -132,34 +151,36 @@ function requireGhAgent(config: PulseConfig): string {
 }
 
 function requireIdentities(config: PulseConfig): void {
+  resolveAgentId(config);
   requireGhAgent(config);
   requireMergeAuthority(config);
   requireAuthor(config);
 }
 
-function requireSigningKey(): string {
+function requireSigningKey(agentId: string = PULSE_AGENT_ID): string {
   try {
-    if (!readAgentPrivateKey(PULSE_AGENT_ID)) {
-      throw new Error(`missing pulse signing key; looked at ${agentKeyCandidates(PULSE_AGENT_ID).join(", ")}`);
+    if (!readAgentPrivateKey(agentId)) {
+      throw new Error(`missing ${agentId} signing key; looked at ${agentKeyCandidates(agentId).join(", ")}`);
     }
-    return resolveAgentKeyPath(PULSE_AGENT_ID)!;
+    return resolveAgentKeyPath(agentId)!;
   } catch (error) {
-    throw new Error(`pulse: signing identity refused: ${(error as Error).message}. Run tps agent create --id pulse with Flair available.`);
+    throw new Error(`pulse: signing identity refused: ${(error as Error).message}. Run tps agent create --id ${agentId} with Flair available.`);
   }
 }
 
 async function requireSigningIdentity(config: PulseConfig): Promise<void> {
-  const keyPath = requireSigningKey();
-  const client = await createMailVerifyClient(PULSE_AGENT_ID, { flairUrl: config.flairUrl, flairKeyPath: keyPath });
+  const agentId = resolveAgentId(config);
+  const keyPath = requireSigningKey(agentId);
+  const client = await createMailVerifyClient(agentId, { flairUrl: config.flairUrl, flairKeyPath: keyPath });
   try {
-    const agent = await client.getAgent(PULSE_AGENT_ID);
-    if (!agent) throw new Error("pulse is not registered in Flair");
-    const seed = readAgentPrivateKey(PULSE_AGENT_ID)!;
+    const agent = await client.getAgent(agentId);
+    if (!agent) throw new Error(`${agentId} is not registered in Flair`);
+    const seed = readAgentPrivateKey(agentId)!;
     const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), seed]), format: "der", type: "pkcs8" });
     const publicKey = createPublicKey(privateKey).export({ format: "jwk" }).x!;
-    if (!agent.publicKey.equals(Buffer.from(publicKey, "base64url"))) throw new Error("pulse signing key does not match its Flair public key");
+    if (!agent.publicKey.equals(Buffer.from(publicKey, "base64url"))) throw new Error(`${agentId} signing key does not match its Flair public key`);
   } catch (error) {
-    throw new Error(`pulse: Flair identity refused: ${(error as Error).message}. Run tps agent create --id pulse with Flair available.`);
+    throw new Error(`pulse: Flair identity refused: ${(error as Error).message}. Run tps agent create --id ${agentId} with Flair available.`);
   }
 }
 
@@ -269,7 +290,7 @@ export function defaultMailSender(to: string, body: string, agentId: string): vo
 function sendMail(to: string, body: string, config: PulseConfig, sender: MailSender): void {
   console.log(`[pulse] mail → ${to}: ${body.slice(0, 80)}…`);
   try {
-    const result = sender(to, body, PULSE_AGENT_ID);
+    const result = sender(to, body, resolveAgentId(config));
     if (result instanceof Promise) {
       // Async sender — race against timeout so one hung delivery cannot
       // wedge the daemon.
@@ -345,7 +366,7 @@ export function handleTransition(
   publisher?: FlairPublisher,
 ): void {
   requireIdentities(config);
-  if (sender === defaultMailSender) requireSigningKey();
+  if (sender === defaultMailSender) requireSigningKey(resolveAgentId(config));
   const oldState = instance.state;
   if (oldState === newState) return;
 
@@ -443,7 +464,7 @@ export function checkReminders(
   now: Date = new Date(),
 ): void {
   requireIdentities(config);
-  if (sender === defaultMailSender) requireSigningKey();
+  if (sender === defaultMailSender) requireSigningKey(resolveAgentId(config));
   const reminders = Object.entries(state.instances).flatMap(([key, instance]) => {
     if (instance.state === "merged") return [];
     const pending = pendingReviews[key] ?? [];
@@ -503,7 +524,7 @@ export function pollOnce(
   const ghAgent = requireGhAgent(config);
   requireMergeAuthority(config);
   requireAuthor(config);
-  if (sender === defaultMailSender) requireSigningKey();
+  if (sender === defaultMailSender) requireSigningKey(resolveAgentId(config));
 
   for (const repo of config.repos) {
     let prs: GhPr[];
