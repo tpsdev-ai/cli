@@ -195,7 +195,7 @@ describe("pulse signing principal from config", () => {
     expect(preflight.verified).toContainEqual(["/Agent/flint", "flint"]);
   });
 
-  test("loadConfig reads a valid agentId from disk and it drives the sender, poll, reminders and identity check", async () => {
+  test("loadConfig reads a valid agentId from disk and it drives the sender, reminders and identity check", async () => {
     const seed = writeKey("flint", 0x62);
     writeKey("pulse", 0x61);
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
@@ -293,7 +293,7 @@ describe("configured agentId refusals", () => {
     expect(() => checkReminders(state, config(), defaultMailSender, {})).toThrow(expected);
   });
 
-  test("an agentId the mail sender refuses (\"flint.ops\") is refused at startup, naming the file, the field and the allowed form", async () => {
+  test("an agentId the mail sender refuses (\"flint.ops\") is refused at startup, naming the file, the field and the allowed characters", async () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint.ops" })));
 
@@ -308,6 +308,91 @@ describe("configured agentId refusals", () => {
         setIntervalFn: (() => { calls++; }) as typeof setInterval,
       }),
     ).rejects.toThrow(/invalid agentId.*flint\.ops/);
+    expect(calls).toBe(0);
+    expect(existsSync(mailDir)).toBe(false);
+  });
+
+  test("an agentId with a doubled hyphen (\"a--b\") is refused at startup with the full rule", async () => {
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "a--b" })));
+
+    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/no hyphen first or last/);
+    expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
+
+    let calls = 0;
+    await expect(
+      startPollLoop(makeConfig({ agentId: "a--b" }), emptyState(), {
+        runner: () => { calls++; throw new Error("must not poll"); },
+        sender: () => { calls++; },
+        publisher: async () => { calls++; },
+        setIntervalFn: (() => { calls++; }) as typeof setInterval,
+      }),
+    ).rejects.toThrow(/invalid agentId.*a--b/);
+    expect(calls).toBe(0);
+    expect(existsSync(mailDir)).toBe(false);
+  });
+
+  test("an agentId ending in a hyphen (\"flint-\") is refused at startup with the full rule", async () => {
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint-" })));
+
+    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/no hyphen first or last/);
+    expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
+
+    let calls = 0;
+    await expect(
+      startPollLoop(makeConfig({ agentId: "flint-" }), emptyState(), {
+        runner: () => { calls++; throw new Error("must not poll"); },
+        sender: () => { calls++; },
+        publisher: async () => { calls++; },
+        setIntervalFn: (() => { calls++; }) as typeof setInterval,
+      }),
+    ).rejects.toThrow(/invalid agentId.*flint-/);
+    expect(calls).toBe(0);
+    expect(existsSync(mailDir)).toBe(false);
+  });
+
+  test("an agentId starting with a hyphen (\"-flint\") is refused at startup with the full rule", async () => {
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "-flint" })));
+
+    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/no hyphen first or last/);
+    expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
+
+    let calls = 0;
+    await expect(
+      startPollLoop(makeConfig({ agentId: "-flint" }), emptyState(), {
+        runner: () => { calls++; throw new Error("must not poll"); },
+        sender: () => { calls++; },
+        publisher: async () => { calls++; },
+        setIntervalFn: (() => { calls++; }) as typeof setInterval,
+      }),
+    ).rejects.toThrow(/invalid agentId.*-flint/);
+    expect(calls).toBe(0);
+    expect(existsSync(mailDir)).toBe(false);
+  });
+
+  test("a 65-character agentId is refused at startup with the full rule", async () => {
+    const agentId = "a".repeat(65);
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId })));
+
+    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/no hyphen first or last/);
+    expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
+
+    let calls = 0;
+    await expect(
+      startPollLoop(makeConfig({ agentId }), emptyState(), {
+        runner: () => { calls++; throw new Error("must not poll"); },
+        sender: () => { calls++; },
+        publisher: async () => { calls++; },
+        setIntervalFn: (() => { calls++; }) as typeof setInterval,
+      }),
+    ).rejects.toThrow(/invalid agentId/);
     expect(calls).toBe(0);
     expect(existsSync(mailDir)).toBe(false);
   });

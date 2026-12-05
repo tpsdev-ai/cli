@@ -135,7 +135,7 @@ export function resolveAgentId(config: PulseConfig): string {
     assertValidAgentId(config.agentId);
   } catch {
     throw new Error(
-      `pulse: invalid agentId (signing agent) "${config.agentId}" — the mail sender refuses it; set "agentId" in ~/.tps/pulse/config.json to letters, digits, underscores and hyphens only`,
+      `pulse: invalid agentId (signing agent) "${config.agentId}" — the mail sender refuses it; set "agentId" in ~/.tps/pulse/config.json to 1-64 ASCII letters, digits, underscores and hyphens, with no hyphen first or last and no two hyphens in a row`,
     );
   }
   return config.agentId;
