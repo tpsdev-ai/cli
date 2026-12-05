@@ -11,6 +11,7 @@ import {
   defaultMailSender,
   handleTransition,
   loadConfig,
+  makeFlairPublisher,
   pollOnce,
   startPollLoop,
   type PrInstance,
@@ -195,6 +196,40 @@ describe("pulse signing principal from config", () => {
     expect(preflight.verified).toContainEqual(["/Agent/flint", "flint"]);
   });
 
+  test("the production Flair publisher signs events and memory writes as flairAgentId, not the mail agentId", async () => {
+    const mailSeed = writeKey("flint", 0x62);
+    const flairSeed = writeKey("pulse-flair", 0x63);
+    const verified: Array<[string, string]> = [];
+    const stub = installStubFlairFetch({ flint: mailSeed, "pulse-flair": flairSeed }, (req, url, caller) => {
+      if (
+        (req.method === "POST" && url.pathname === "/OrgEvent/") ||
+        (req.method === "PUT" && url.pathname.startsWith("/Memory/"))
+      ) {
+        verified.push([`${req.method} ${url.pathname}`, caller]);
+      }
+      return Response.json({ ok: true });
+    });
+    try {
+      const config = makeConfig({
+        agentId: "flint",
+        flairAgentId: "pulse-flair",
+        flairAgentKey: join(keyDir, "pulse-flair.key"),
+      });
+      const publisher = makeFlairPublisher(config);
+      expect(publisher).toBeDefined();
+      const instance = { ...makeInstance(), lastTransitionAt: new Date(0).toISOString() } as PrInstance;
+
+      await publisher!("pr:example/repo#42", null, "reviewing", instance);
+
+      expect(verified.map(([, caller]) => caller)).toEqual(["pulse-flair", "pulse-flair"]);
+      expect(verified[0]?.[0]).toBe("POST /OrgEvent/");
+      expect(verified[1]?.[0]).toMatch(/^PUT \/Memory\//);
+      expect(verified.some(([, caller]) => caller === "flint")).toBe(false);
+    } finally {
+      stub.stop();
+    }
+  });
+
   test("loadConfig reads a valid agentId from disk and it drives the sender, reminders and identity check", async () => {
     const seed = writeKey("flint", 0x62);
     writeKey("pulse", 0x61);
@@ -297,7 +332,7 @@ describe("configured agentId refusals", () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint.ops" })));
 
-    expect(() => loadConfig()).toThrow(/invalid agentId.*flint\.ops.*config\.json.*letters, digits, underscores and hyphens/);
+    expect(() => loadConfig()).toThrow(/invalid agentId.*flint\.ops.*config\.json.*ASCII letters, digits, underscores and hyphens/);
 
     let calls = 0;
     await expect(
@@ -316,7 +351,7 @@ describe("configured agentId refusals", () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "a--b" })));
 
-    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/1-64 ASCII letters, digits, underscores and hyphens/);
     expect(() => loadConfig()).toThrow(/no hyphen first or last/);
     expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
 
@@ -337,7 +372,7 @@ describe("configured agentId refusals", () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "flint-" })));
 
-    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/1-64 ASCII letters, digits, underscores and hyphens/);
     expect(() => loadConfig()).toThrow(/no hyphen first or last/);
     expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
 
@@ -358,7 +393,7 @@ describe("configured agentId refusals", () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId: "-flint" })));
 
-    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/1-64 ASCII letters, digits, underscores and hyphens/);
     expect(() => loadConfig()).toThrow(/no hyphen first or last/);
     expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
 
@@ -380,7 +415,7 @@ describe("configured agentId refusals", () => {
     mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(makeConfig({ agentId })));
 
-    expect(() => loadConfig()).toThrow(/1-64/);
+    expect(() => loadConfig()).toThrow(/1-64 ASCII letters, digits, underscores and hyphens/);
     expect(() => loadConfig()).toThrow(/no hyphen first or last/);
     expect(() => loadConfig()).toThrow(/no two hyphens in a row/);
 
