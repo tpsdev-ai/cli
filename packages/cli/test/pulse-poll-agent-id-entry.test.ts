@@ -189,7 +189,8 @@ describe("pollOnce refuses an invalid agentId before any GitHub read, state chan
       rejected = e.message;
     });
     report("startPollLoop dry-run", [...h.effects, `REJECT:${rejected.slice(0, 70)}`]);
-    expect(rejected).toContain("invalid agentId");
+    expect(rejected).toStartWith("pulse: invalid agentId (signing agent)");
+    expect(JSON.stringify(h.state)).toBe(h.stateAtStart);
     expect(h.effects).toEqual([]);
   });
 });
