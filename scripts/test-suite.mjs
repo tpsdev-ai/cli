@@ -391,11 +391,25 @@ export function runSuite({
     child.on("error", (err) => {
       clearInterval(watchdog);
       removeSignalHandlers();
+      // A failed spawn has no pid: this handler owns cleanup, including the
+      // throwaway root.
+      try {
+        rmSync(isoRoot, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
       logStream.end();
       rejectExit(err);
     });
     child.on("close", (code) => {
+      // A failed spawn has no pid; its error handler already cleaned up.
+      if (child.pid === undefined) return;
       clearInterval(watchdog);
+      // cli#1137: a cancel's leader can close on the forwarded signal while a
+      // same-group descendant that ignores it survives. Kill the group before
+      // clearing the escalation timer and handlers, so the descendant cannot
+      // outlive the launcher.
+      if (cancelSignal) killGroup("SIGKILL");
       removeSignalHandlers();
       // A forwarded cancel signal exits with the shell's 128+signal code; a
       // suite the watchdog killed exits non-zero and names itself in the block.
