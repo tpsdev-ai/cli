@@ -4,6 +4,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { REPO, SILENCE_LIMIT_MS, runSuite, silenceLimitMs } from "../../../scripts/test-suite.mjs";
 
 const LAUNCHER = join(REPO, "scripts", "test-suite.mjs");
@@ -366,6 +367,75 @@ describe("test-suite.mjs escalates when the leader ignores the cancel (cli#1137)
       killLauncher(run.child);
       rmSync(run.home, { recursive: true, force: true });
       rmSync(run.dir, { recursive: true, force: true });
+    }
+  }, 40_000);
+});
+
+describe("test-suite.mjs exits when a cancel cannot settle (cli#1137)", () => {
+  test("a descendant that escaped the group and holds the output pipe open is cut off by the ~7 s process.exit backstop", async () => {
+    const marker = "600.453";
+    const fixture = [
+      'import { test } from "bun:test";',
+      'import { spawn } from "node:child_process";',
+      'test("leader", async () => {',
+      `  spawn("sh", ["-c", "exec sleep ${marker}"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });`,
+      "  await new Promise((resolve) => setTimeout(resolve, 600_000));",
+      "}, 600_000);",
+      "",
+    ].join("\n");
+    const run = startFixture("cancel-backstop", fixture, "cli1137-backstop-");
+    try {
+      expect(await waitFor(() => markerPids(marker).length > 0, 10_000), `sleep ${marker} never appeared: ${run.output()}`).toBe(true);
+      const pid = run.child.pid;
+      if (!pid) throw new Error("the launcher did not start");
+      const signalledAt = performance.now();
+      process.kill(pid, "SIGTERM");
+      const exited = await waitForExit(run.child, 15_000);
+      const sinceSignal = performance.now() - signalledAt;
+      expect(exited.timedOut, `the launcher did not exit after SIGTERM: ${run.output()}`).toBe(false);
+      expect(exited.code, run.output()).toBe(143);
+      expect(sinceSignal, `the launcher exited before the 5 s + 2 s backstop: ${run.output()}`).toBeGreaterThanOrEqual(7_000);
+      expect(sinceSignal, `the launcher overran the backstop margin: ${run.output()}`).toBeLessThanOrEqual(12_000);
+    } finally {
+      killMarkerAndGroup(marker);
+      killLauncher(run.child);
+      rmSync(run.home, { recursive: true, force: true });
+      rmSync(run.dir, { recursive: true, force: true });
+    }
+    expect(markerPids(marker), `sleep ${marker} outlived the test`).toEqual([]);
+  }, 40_000);
+
+  test("a cancel signal with no spawned child exits at once with the signal's code", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cli1137-nochild-"));
+    try {
+      const script = join(dir, "no-child.mjs");
+      const home = join(dir, "home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(
+        script,
+        [
+          `import { runSuite } from ${JSON.stringify(pathToFileURL(LAUNCHER).href)};`,
+          'const before = new Set(process.listeners("SIGTERM"));',
+          "runSuite({",
+          '  suite: "nochild",',
+          '  args: ["./x.test.ts"],',
+          `  cwd: ${JSON.stringify(join(dir, "missing-directory"))},`,
+          `  env: { ...process.env, HOME: ${JSON.stringify(home)} },`,
+          `  reportDir: ${JSON.stringify(join(dir, "reports"))},`,
+          `  tempBase: ${JSON.stringify(dir)},`,
+          "}).catch(() => process.exit(1));",
+          // The handler runSuite just registered is the one listener not present before.
+          'const handler = process.listeners("SIGTERM").find((fn) => !before.has(fn));',
+          "if (!handler) process.exit(3);",
+          // Synchronously, before the nextTick spawn error: exit 143 here, or 1 from the catch.
+          "handler();",
+          "",
+        ].join("\n"),
+      );
+      const res = spawnSync("node", [script], { encoding: "utf8", timeout: 30_000, env: { ...process.env, HOME: home } });
+      expect(res.status, `${res.stdout ?? ""}${res.stderr ?? ""}`).toBe(143);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 40_000);
 });
