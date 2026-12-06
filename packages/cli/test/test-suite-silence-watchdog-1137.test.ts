@@ -22,8 +22,6 @@ function blockingFixture(sleepArg: string): string {
   ].join("\n");
 }
 
-const BLOCKING_FIXTURE = blockingFixture("600");
-
 /**
  * A fixture that spawns a same-group descendant which ignores INT/TERM/HUP and
  * keeps running, then waits. With `leaderIgnoresTerm` the leader also ignores
@@ -98,18 +96,6 @@ function runFixture(
   });
   rmSync(home, { recursive: true, force: true });
   return { status: res.status, output: `${res.stdout ?? ""}${res.stderr ?? ""}`, dir };
-}
-
-/** PIDs of `sleep 600` processes on this host, whatever their parent. */
-function sleep600Pids(): Set<string> {
-  const res = spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8" });
-  expect(res.status, res.stderr ?? "").toBe(0);
-  const pids = new Set<string>();
-  for (const line of (res.stdout ?? "").split("\n")) {
-    const match = line.trim().match(/^(\d+)\s+sleep 600$/);
-    if (match?.[1]) pids.add(match[1]);
-  }
-  return pids;
 }
 
 /**
@@ -282,25 +268,15 @@ describe("test-suite.mjs silence watchdog (cli#1137)", () => {
   }, 150_000);
 
   test("after the kill, no sleep process from that test survives", () => {
-    const before = sleep600Pids();
-    const run = runFixture("blocking", BLOCKING_FIXTURE, "cli1137-survivors-", "3000", 120_000);
+    const marker = "600.573";
+    const run = runFixture("blocking", blockingFixture(marker), "cli1137-survivors-", "3000", 120_000);
     try {
       expect(run.status, run.output).not.toBe(0);
-      const survivors = [...sleep600Pids()].filter((pid) => !before.has(pid));
-      expect(survivors, `sleep PIDs left behind: ${survivors.join(", ")}`).toEqual([]);
+      const survivors = markerPids(marker);
+      expect(survivors, `sleep ${marker} left behind: ${survivors.join(", ")}`).toEqual([]);
     } finally {
-      // Kill this test's markers, then remove its directory; if the listing fails, there is nothing to kill by pid.
-      try {
-        for (const pid of [...sleep600Pids()].filter((pid) => !before.has(pid))) {
-          try {
-            process.kill(Number(pid), "SIGKILL");
-          } catch {
-            /* already gone */
-          }
-        }
-      } catch {
-        /* the listing failed; there is nothing to kill by pid */
-      }
+      // Kill this test's marker processes, then remove its directory; if the listing fails, there is nothing to kill by pid.
+      killMarkerAndGroup(marker);
       rmSync(run.dir, { recursive: true, force: true });
     }
   }, 150_000);

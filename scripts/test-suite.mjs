@@ -208,10 +208,12 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
 }
 
 /**
- * Run one suite. Resolves with the child's exit code (1 for a signal). The
- * child's output is forwarded to this process AND written to the suite's log,
- * so the CI step's own log still shows the tests. The suite's OWN report and log
- * are deleted first: this run's report must be the one that gets read.
+ * Run one suite. Resolves with the exit code the launcher uses: 130/143/129
+ * after a forwarded SIGINT/SIGTERM/SIGHUP, 1 when the watchdog killed the
+ * suite or the child ended on any other signal, otherwise the child's exit
+ * code. The child's output is forwarded to this process AND written to the
+ * suite's log, so the CI step's own log still shows the tests. The suite's OWN
+ * report and log are deleted first: this run's report must be the one that gets read.
  */
 export function runSuite({
   suite,
