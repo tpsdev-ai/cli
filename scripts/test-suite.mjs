@@ -128,22 +128,22 @@ export function silenceLimitMs(env = process.env) {
 }
 
 /**
- * The process tree under a suite's child, selected by process group. The child
- * is spawned detached, so it leads its own group and every descendant that did
- * not create one is in it. `ps -g` selects by session on some ps builds, so the
- * pgid column is filtered here instead; the whole table is the fallback when
- * that read fails.
+ * The processes in a suite's child's process group (`pgid`). The child is
+ * spawned detached, so it leads its own group; this listing keeps only rows
+ * whose pgid is that group. One portable `ps` invocation: `-ww` for an
+ * unlimited-width args column, and no GNU-only columns or `--forest`. If it
+ * fails or times out, the block says so rather than printing an unfiltered
+ * listing.
  */
 function silenceProcessTree(pgid) {
-  const table = spawnSync("ps", ["-ww", "-eo", "pid,ppid,pgid,etime,stat,wchan:20,args", "--forest"], {
+  const group = String(pgid);
+  const table = spawnSync("ps", ["-ww", "-eo", "pid,ppid,pgid,etime,stat,args"], {
     encoding: "utf8",
+    timeout: 5_000,
   });
-  if (table.error || table.status !== 0 || !table.stdout) {
-    const fallback = spawnSync("ps", ["-ef"], { encoding: "utf8" });
-    return fallback.stdout?.trim() || "(process tree unavailable)";
-  }
+  if (table.error || table.status !== 0 || !table.stdout) return "(process list unavailable)";
   const [header, ...rows] = table.stdout.split("\n");
-  const inGroup = rows.filter((row) => row.trim().split(/\s+/)[2] === String(pgid));
+  const inGroup = rows.filter((row) => row.trim().split(/\s+/)[2] === group);
   return [header, ...inGroup].join("\n");
 }
 
@@ -281,12 +281,60 @@ export function runSuite({
     ...(reporters.length ? [] : ["--reporter=junit", `--reporter-outfile=${xml}`]),
     ...args,
   ];
-  // cli#1137: the child leads its own process group (`detached`), so the
-  // watchdog's SIGKILL reaches every grandchild it spawned.
+  // cli#1137: the child leads its own process group (`detached`), so a kill or a
+  // forwarded cancel signal reaches every process still in the suite's process
+  // group.
   const child = spawn("bun", bunArgs, { cwd, env: childEnv, detached: true });
 
+  // cli#1137: forward SIGINT/SIGTERM/SIGHUP to the suite's process group. A
+  // detached child survives the supervisor's default termination unless the
+  // signal is forwarded, so without this a Ctrl-C left the suite running.
+  const CANCEL_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+  let cancelSignal = null;
+  let forceKillTimer = null;
+  const signalHandlers = new Map();
+  const killGroup = (sig) => {
+    if (!child.pid) return;
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {
+        /* the child and its group are already gone */
+      }
+    }
+  };
+  const removeSignalHandlers = () => {
+    for (const [sig, handler] of signalHandlers) process.off(sig, handler);
+    signalHandlers.clear();
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer);
+      forceKillTimer = null;
+    }
+  };
+  for (const [sig, exitCode] of Object.entries(CANCEL_SIGNALS)) {
+    const handler = () => {
+      if (cancelSignal) return;
+      cancelSignal = sig;
+      if (!child.pid) {
+        removeSignalHandlers();
+        process.exit(exitCode);
+      }
+      killGroup(sig);
+      forceKillTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        // If SIGKILL does not produce a close event promptly, still leave non-zero.
+        forceKillTimer = setTimeout(() => process.exit(exitCode), 2_000);
+      }, 5_000);
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+
   // cli#1137: the no-output watchdog. Every chunk from stdout or stderr counts
-  // as output; the last 8 KiB is kept so the kill block can name the last line.
+  // as output; the last 8,192 UTF-16 code units are kept so the kill block can
+  // name the last line.
   const silenceLimit = silenceLimitMs(env);
   let lastOutputAt = Date.now();
   let tail = "";
@@ -307,8 +355,9 @@ export function runSuite({
       "",
       `test-suite: no output for ${Math.floor(quietFor / 1000)} s in ${suite} \u2014 killed`,
       `test-suite: last output line: ${lastOutputLine()}`,
-      "test-suite: process tree under the child:",
+      "test-suite: processes in the suite's process group:",
       silenceProcessTree(child.pid),
+      "test-suite: end of diagnostic",
       "",
     ].join("\n");
     process.stderr.write(block);
@@ -341,13 +390,16 @@ export function runSuite({
   return new Promise((resolveExit, rejectExit) => {
     child.on("error", (err) => {
       clearInterval(watchdog);
+      removeSignalHandlers();
       logStream.end();
       rejectExit(err);
     });
     child.on("close", (code) => {
       clearInterval(watchdog);
-      // A suite the watchdog killed exits non-zero and names itself in the block.
-      let exitCode = silenceKilled ? 1 : (code ?? 1);
+      removeSignalHandlers();
+      // A forwarded cancel signal exits with the shell's 128+signal code; a
+      // suite the watchdog killed exits non-zero and names itself in the block.
+      let exitCode = cancelSignal ? CANCEL_SIGNALS[cancelSignal] : silenceKilled ? 1 : (code ?? 1);
       // cli#430: compare the ~/.tps snapshot before/after. A recorded metadata
       // difference is reported and fails the lane even when every test passed (a
       // diagnostic — see scripts/test-home-guard.mjs for what it can miss).
