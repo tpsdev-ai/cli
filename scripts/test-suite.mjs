@@ -213,7 +213,12 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
  * the watchdog killed the suite or the child ended on any other signal, and
  * otherwise to the child's exit code. It resolves 1 instead when the HOME guard
  * records a ~/.tps change or the report paths are refused before sealing, and
- * rejects on any other error while checking the report paths or sealing. The
+ * rejects on any other error while checking the report paths or sealing. Two
+ * cancellation paths exit this process instead of settling: after a forwarded
+ * SIGINT/SIGTERM/SIGHUP it calls process.exit with that signal's code when no
+ * child was spawned, or when the child's close event has not arrived about seven
+ * seconds later (SIGKILL to the group after five seconds, then two more), for
+ * example because a descendant keeps the output pipe open. The
  * child's output is forwarded to this process AND written to the
  * suite's log, so the CI step's own log still shows the tests. The suite's OWN
  * report and log are deleted first: this run's report must be the one that gets read.
