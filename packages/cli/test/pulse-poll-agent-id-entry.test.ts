@@ -1,7 +1,8 @@
-// pollOnce must refuse an invalid agentId before it reads GitHub, writes to
-// state.instances or a tracked instance, sends or publishes (cli#1131).
-// These effects of pollOnce are recorded in one ordered log (not recorded: the
-// state.lastPollAt write, history pushes, mail removed by gcMessages):
+// pollOnce must refuse an invalid agentId before it reads GitHub, changes
+// state, sends or publishes (cli#1131). Each refusal case compares a JSON
+// snapshot of the whole state (state.lastPollAt and every instance, including
+// its history) taken before the call with the state after it, and these
+// effects are recorded in one ordered log (mail removed by gcMessages is not):
 //   gh:<endpoint>        a GitHub API read through the injected runner
 //   state.set:<key>      a new key written into state.instances
 //   inst.set:<prop>      a property written on an already-tracked instance
@@ -106,7 +107,7 @@ function harness(tracked: boolean) {
   spyOn(console, "error").mockImplementation((...a: unknown[]) => {
     effects.push(`mailfail:${String(a[0]).slice(0, 70)}`);
   });
-  return { effects, runner, sender, publisher, state };
+  return { effects, runner, sender, publisher, state, stateAtStart: JSON.stringify(state) };
 }
 
 function run(cfg: PulseConfig, h: ReturnType<typeof harness>, sender: MailSender) {
@@ -133,7 +134,7 @@ function beforeRefusal(effects: string[]) {
   return i === -1 ? effects : effects.slice(0, i);
 }
 
-describe("pollOnce refuses an invalid agentId before any effect", () => {
+describe("pollOnce refuses an invalid agentId before any GitHub read, state change, send or publish", () => {
   for (const agentId of ["flint.ops", "a--b", ""]) {
     test(`injected sender, new PR, one reviewer, agentId ${JSON.stringify(agentId)}`, () => {
       const h = harness(false);
@@ -141,6 +142,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
       report(`new PR, reviewer, agentId=${JSON.stringify(agentId)}`, h.effects);
       expect(threw).toBe(true);
       expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
+      expect(JSON.stringify(h.state)).toBe(h.stateAtStart);
       expect(beforeRefusal(h.effects)).toEqual([]);
     });
   }
@@ -151,6 +153,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
     report("new PR, no reviewers", h.effects);
     expect(threw).toBe(true);
     expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
+    expect(JSON.stringify(h.state)).toBe(h.stateAtStart);
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
@@ -160,15 +163,17 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
     report("tracked PR", h.effects);
     expect(threw).toBe(true);
     expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
+    expect(JSON.stringify(h.state)).toBe(h.stateAtStart);
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
-  test("CONTROL: defaultMailSender refuses before any effect", () => {
+  test("CONTROL: defaultMailSender refuses before any GitHub read, state change, send or publish", () => {
     const h = harness(false);
     const threw = run(config("flint.ops", ["reviewer-a"]), h, defaultMailSender);
     report("defaultMailSender", h.effects);
     expect(threw).toBe(true);
     expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
+    expect(JSON.stringify(h.state)).toBe(h.stateAtStart);
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
