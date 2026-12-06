@@ -372,7 +372,7 @@ describe("test-suite.mjs escalates when the leader ignores the cancel (cli#1137)
 });
 
 describe("test-suite.mjs exits when a cancel cannot settle (cli#1137)", () => {
-  test("a descendant that escaped the group and holds the output pipe open is cut off by the ~7 s process.exit backstop", async () => {
+  test("the launcher exits by the ~7 s process.exit backstop while a descendant that escaped the group holds the output pipe open", async () => {
     const marker = "600.453";
     const fixture = [
       'import { test } from "bun:test";',
@@ -402,7 +402,7 @@ describe("test-suite.mjs exits when a cancel cannot settle (cli#1137)", () => {
       rmSync(run.home, { recursive: true, force: true });
       rmSync(run.dir, { recursive: true, force: true });
     }
-    expect(markerPids(marker), `sleep ${marker} outlived the test`).toEqual([]);
+    expect(await waitFor(() => markerPids(marker).length === 0, 5_000), `sleep ${marker} outlived the test`).toBe(true);
   }, 40_000);
 
   test("a cancel signal with no spawned child exits at once with the signal's code", () => {

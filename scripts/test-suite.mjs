@@ -130,8 +130,7 @@ export function silenceLimitMs(env = process.env) {
 /**
  * The processes in a suite's child's process group (`pgid`). The child is
  * spawned detached, so it leads its own group; this listing keeps only rows
- * whose pgid is that group. One portable `ps` invocation: `-ww` for an
- * unlimited-width args column, and no GNU-only columns or `--forest`. If it
+ * whose pgid is that group, read from `ps`. If it
  * fails or times out, the block says so rather than printing an unfiltered
  * listing.
  */
@@ -208,15 +207,12 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
 }
 
 /**
- * Run one suite. Resolves with the exit code the launcher uses. The child's
- * result maps to 130/143/129 after a forwarded SIGINT/SIGTERM/SIGHUP, to 1 when
- * the watchdog killed the suite or the child ended on any other signal, and
- * otherwise to the child's exit code. It resolves 1 instead when the HOME guard
- * records a ~/.tps change or the report paths are refused before sealing, and
- * rejects on any other error while checking the report paths or sealing. Two
- * cancellation paths exit this process instead of settling: after a forwarded
- * SIGINT/SIGTERM/SIGHUP it calls process.exit with that signal's code when no
- * child was spawned, or when the child's close event has not arrived about seven
+ * Run one suite. Resolves with the exit code the launcher uses: 130/143/129
+ * after a forwarded SIGINT/SIGTERM/SIGHUP, and a nonzero code when the watchdog
+ * killed the suite or the HOME guard records a ~/.tps change. Two cancellation
+ * paths exit this process instead of settling: when SIGINT/SIGTERM/SIGHUP
+ * reaches the launcher it calls process.exit with that signal's code if no
+ * child was spawned, or if the child's close event has not arrived about seven
  * seconds later (SIGKILL to the group after five seconds, then two more), for
  * example because a descendant keeps the output pipe open. The
  * child's output is forwarded to this process AND written to the
@@ -343,8 +339,8 @@ export function runSuite({
   }
 
   // cli#1137: the no-output watchdog. Every chunk from stdout or stderr counts
-  // as output; the last 8,192 UTF-16 code units are kept so the kill block can
-  // name the last line.
+  // as output; the tail of the output is kept so the kill block can name the
+  // last line.
   const silenceLimit = silenceLimitMs(env);
   let lastOutputAt = Date.now();
   let tail = "";
