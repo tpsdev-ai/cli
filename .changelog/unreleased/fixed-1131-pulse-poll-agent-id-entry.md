@@ -1,0 +1,1 @@
+- **`pollOnce` checks the configured `agentId` with its other entry checks, before any GitHub read, state change or send, whatever mail sender is in use** (#1131). `tps pulse start` already refused an invalid `agentId` before its first poll; direct callers of `pollOnce` with an injected sender now get the same refusal.
