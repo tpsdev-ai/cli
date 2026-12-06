@@ -80,7 +80,7 @@
  * reports). A caller's `--reporter=<name>` is passed on, and the launcher then
  * adds none of its own reporter flags.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -107,6 +107,45 @@ export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
  * (cli#430). Passed to `bun --preload`, so it loads before any test module.
  */
 export const HOME_ISOLATION_PRELOAD = join(REPO, "scripts", "home-isolation-preload.ts");
+
+/**
+ * The no-output watchdog's default (cli#1137). The longest gap between two
+ * output lines in a green run of the Unit & Integration Tests job is 16.3 s,
+ * so 180 s is more than 10x margin. TPS_TEST_SILENCE_MS may only LOWER it: a
+ * value above the default is clamped back to the default, so the override can
+ * neither raise nor disable the limit (a missing, non-numeric or non-positive
+ * value is the default too).
+ */
+export const SILENCE_LIMIT_MS = 180_000;
+
+/** The watchdog limit for one run, from TPS_TEST_SILENCE_MS, never above the default. */
+export function silenceLimitMs(env = process.env) {
+  const raw = env.TPS_TEST_SILENCE_MS;
+  if (raw === undefined || raw === "") return SILENCE_LIMIT_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return SILENCE_LIMIT_MS;
+  return Math.min(Math.floor(value), SILENCE_LIMIT_MS);
+}
+
+/**
+ * The process tree under a suite's child, selected by process group. The child
+ * is spawned detached, so it leads its own group and every descendant that did
+ * not create one is in it. `ps -g` selects by session on some ps builds, so the
+ * pgid column is filtered here instead; the whole table is the fallback when
+ * that read fails.
+ */
+function silenceProcessTree(pgid) {
+  const table = spawnSync("ps", ["-ww", "-eo", "pid,ppid,pgid,etime,stat,wchan:20,args", "--forest"], {
+    encoding: "utf8",
+  });
+  if (table.error || table.status !== 0 || !table.stdout) {
+    const fallback = spawnSync("ps", ["-ef"], { encoding: "utf8" });
+    return fallback.stdout?.trim() || "(process tree unavailable)";
+  }
+  const [header, ...rows] = table.stdout.split("\n");
+  const inGroup = rows.filter((row) => row.trim().split(/\s+/)[2] === String(pgid));
+  return [header, ...inGroup].join("\n");
+}
 
 /** The in-repo report directory, used unless TPS_TEST_REPORT_DIR is set. */
 export const DEFAULT_REPORT_DIR = join(REPO, "test-reports");
@@ -242,22 +281,73 @@ export function runSuite({
     ...(reporters.length ? [] : ["--reporter=junit", `--reporter-outfile=${xml}`]),
     ...args,
   ];
-  const child = spawn("bun", bunArgs, { cwd, env: childEnv });
+  // cli#1137: the child leads its own process group (`detached`), so the
+  // watchdog's SIGKILL reaches every grandchild it spawned.
+  const child = spawn("bun", bunArgs, { cwd, env: childEnv, detached: true });
+
+  // cli#1137: the no-output watchdog. Every chunk from stdout or stderr counts
+  // as output; the last 8 KiB is kept so the kill block can name the last line.
+  const silenceLimit = silenceLimitMs(env);
+  let lastOutputAt = Date.now();
+  let tail = "";
+  let silenceKilled = false;
+  const lastOutputLine = () => {
+    const lines = tail.split(/\r?\n/).map((line) => line.trimEnd());
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].length > 0) return lines[i];
+    }
+    return "(none)";
+  };
+  const watchdog = setInterval(() => {
+    if (silenceKilled) return;
+    const quietFor = Date.now() - lastOutputAt;
+    if (quietFor < silenceLimit) return;
+    silenceKilled = true;
+    const block = [
+      "",
+      `test-suite: no output for ${Math.floor(quietFor / 1000)} s in ${suite} \u2014 killed`,
+      `test-suite: last output line: ${lastOutputLine()}`,
+      "test-suite: process tree under the child:",
+      silenceProcessTree(child.pid),
+      "",
+    ].join("\n");
+    process.stderr.write(block);
+    logStream.write(block);
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* the child and its group are already gone */
+      }
+    }
+  }, 250);
+
+  const noteOutput = (chunk) => {
+    lastOutputAt = Date.now();
+    tail = (tail + chunk.toString("utf8")).slice(-8192);
+  };
   child.stdout?.on("data", (chunk) => {
+    noteOutput(chunk);
     process.stdout.write(chunk);
     logStream.write(chunk);
   });
   child.stderr?.on("data", (chunk) => {
+    noteOutput(chunk);
     process.stderr.write(chunk);
     logStream.write(chunk);
   });
   return new Promise((resolveExit, rejectExit) => {
     child.on("error", (err) => {
+      clearInterval(watchdog);
       logStream.end();
       rejectExit(err);
     });
     child.on("close", (code) => {
-      let exitCode = code ?? 1;
+      clearInterval(watchdog);
+      // A suite the watchdog killed exits non-zero and names itself in the block.
+      let exitCode = silenceKilled ? 1 : (code ?? 1);
       // cli#430: compare the ~/.tps snapshot before/after. A recorded metadata
       // difference is reported and fails the lane even when every test passed (a
       // diagnostic — see scripts/test-home-guard.mjs for what it can miss).
