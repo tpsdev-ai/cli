@@ -1,6 +1,7 @@
-// pollOnce must refuse an invalid agentId before it reads, writes or marks
-// anything (cli#1131).
-// Every effect pollOnce can cause is recorded in one ordered log:
+// pollOnce must refuse an invalid agentId before it reads GitHub, writes to
+// state.instances or a tracked instance, sends or publishes (cli#1131).
+// These effects of pollOnce are recorded in one ordered log (not recorded: the
+// state.lastPollAt write, history pushes, mail removed by gcMessages):
 //   gh:<endpoint>        a GitHub API read through the injected runner
 //   state.set:<key>      a new key written into state.instances
 //   inst.set:<prop>      a property written on an already-tracked instance
