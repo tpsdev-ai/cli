@@ -1,7 +1,7 @@
 /** cli#1137: a suite that stops printing is killed, named, and leaves no process in the suite's process group. */
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO, SILENCE_LIMIT_MS, runSuite, silenceLimitMs } from "../../../scripts/test-suite.mjs";
@@ -289,7 +289,7 @@ describe("test-suite.mjs silence watchdog (cli#1137)", () => {
       const survivors = [...sleep600Pids()].filter((pid) => !before.has(pid));
       expect(survivors, `sleep PIDs left behind: ${survivors.join(", ")}`).toEqual([]);
     } finally {
-      // This finally cleans up before any expect; a failed listing must not skip the kill.
+      // Kill this test's markers, then remove its directory; if the listing fails, there is nothing to kill by pid.
       try {
         for (const pid of [...sleep600Pids()].filter((pid) => !before.has(pid))) {
           try {
@@ -515,23 +515,52 @@ function startFixture(name: string, fixture: string, prefix: string) {
 }
 
 /**
- * A fixture that spawns a same-group `sleep <marker>` and, on a cancel signal,
- * records the signal it received in `signal-received` before exiting.
+ * A fixture whose leader spawns a same-group `node` descendant. The descendant
+ * registers SIGINT/SIGTERM/SIGHUP handlers, signals that they are ready, and
+ * only then spawns `sleep <marker>`. The leader records the signal it received
+ * in `signal-received`, waits for the descendant to close, then exits.
  */
 function interruptFixture(marker: string): string {
   return [
     'import { test } from "bun:test";',
     'import { spawn } from "node:child_process";',
-    'import { writeFileSync } from "node:fs";',
+    'import { existsSync, writeFileSync } from "node:fs";',
     'const CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };',
+    "let descendant = null;",
+    "writeFileSync(",
+    '  "descendant.cjs",',
+    "  [",
+    '    \'const { spawn } = require("node:child_process");\',',
+    '    \'const { writeFileSync } = require("node:fs");\',',
+    '    "const marker = process.argv[2];",',
+    '    \'for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {\',',
+    '    \'  process.on(sig, () => {\',',
+    '    \'    writeFileSync("descendant-signal-received", sig);\',',
+    '    \'    process.exit(0);\',',
+    '    \'  });\',',
+    '    "}",',
+    '    \'writeFileSync("descendant-ready", "");\',',
+    '    \'spawn("sleep", [marker], { stdio: "ignore" });\',',
+    '    "setInterval(() => {}, 1000);",',
+    '    "",',
+    '  ].join("\\n"),',
+    ");",
     "for (const [sig, code] of Object.entries(CODES)) {",
     "  process.on(sig, () => {",
     '    writeFileSync("signal-received", sig);',
-    "    process.exit(code);",
+    "    if (descendant && descendant.exitCode === null) {",
+    "      descendant.on(\"close\", () => process.exit(code));",
+    "    } else {",
+    "      process.exit(code);",
+    "    }",
     "  });",
     "}",
     'test("interrupt", async () => {',
-    `  spawn("sleep", ["${marker}"], { stdio: "ignore" });`,
+    `  descendant = spawn("node", ["descendant.cjs", "${marker}"], { stdio: "ignore" });`,
+    "  for (let i = 0; i < 500 && !existsSync(\"descendant-ready\"); i += 1) {",
+    "    await new Promise((resolve) => setTimeout(resolve, 20));",
+    "  }",
+    '  if (!existsSync("descendant-ready")) throw new Error("descendant never registered its handlers");',
     "  await new Promise(() => {});",
     "}, 600_000);",
     "",
@@ -560,7 +589,10 @@ function waitForExit(
 async function interruptCase(sig: "SIGINT" | "SIGTERM" | "SIGHUP", marker: string, expectedCode: number) {
   const run = startFixture("interrupt", interruptFixture(marker), `cli1137-${sig.toLowerCase()}-`);
   try {
-    expect(await waitFor(() => markerPids(marker).length > 0, 10_000), `sleep ${marker} never appeared: ${run.output()}`).toBe(true);
+    expect(
+      await waitFor(() => existsSync(join(run.dir, "descendant-ready")) && markerPids(marker).length > 0, 10_000),
+      `the descendant never registered or sleep ${marker} never appeared: ${run.output()}`,
+    ).toBe(true);
     const pid = run.child.pid;
     if (!pid) throw new Error("the launcher did not start");
     const sentAt = performance.now();
@@ -568,6 +600,13 @@ async function interruptCase(sig: "SIGINT" | "SIGTERM" | "SIGHUP", marker: strin
     const exited = await waitForExit(run.child, 10_000);
     const sinceSignal = performance.now() - sentAt;
     expect(exited.timedOut, `the launcher did not exit after ${sig}: ${run.output()}`).toBe(false);
+    let descendantReceived = "(none)";
+    try {
+      descendantReceived = readFileSync(join(run.dir, "descendant-signal-received"), "utf8").trim();
+    } catch {
+      /* the descendant exited before it could record the signal */
+    }
+    expect(descendantReceived, run.output()).toBe(sig);
     expect(sinceSignal, `the launcher did not exit before the 5 s escalation: ${run.output()}`).toBeLessThan(4_000);
     const gone = await waitFor(() => markerPids(marker).length === 0, 5_000);
     expect(gone, `sleep ${marker} survived ${sig}: ${markerPids(marker).join(", ")}`).toBe(true);
