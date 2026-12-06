@@ -207,9 +207,8 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
 }
 
 /**
- * Run one suite. Resolves with the exit code the launcher uses: 130/143/129
- * after a forwarded SIGINT/SIGTERM/SIGHUP, and a nonzero code when the watchdog
- * killed the suite or the HOME guard records a ~/.tps change. Two cancellation
+ * Run one suite. A watchdog kill or a recorded HOME-guard change fails the
+ * suite. Two cancellation
  * paths exit this process instead of settling: when SIGINT/SIGTERM/SIGHUP
  * reaches the launcher it calls process.exit with that signal's code if no
  * child was spawned, or if the child's close event has not arrived about seven
@@ -417,8 +416,8 @@ export function runSuite({
       // outlive the launcher.
       if (cancelSignal) killGroup("SIGKILL");
       removeSignalHandlers();
-      // A forwarded cancel signal exits with the shell's 128+signal code; a
-      // suite the watchdog killed exits non-zero and names itself in the block.
+      // Choose the cancellation or child result before applying the HOME and
+      // report-path guards.
       let exitCode = cancelSignal ? CANCEL_SIGNALS[cancelSignal] : silenceKilled ? 1 : (code ?? 1);
       // cli#430: compare the ~/.tps snapshot before/after. A recorded metadata
       // difference is reported and fails the lane even when every test passed (a
