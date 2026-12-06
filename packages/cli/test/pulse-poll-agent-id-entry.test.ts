@@ -124,6 +124,10 @@ function report(name: string, effects: string[]) {
   process.stdout.write(`EFFECTS [${name}]\n${effects.map((e, i) => `  ${i + 1}. ${e}`).join("\n")}\n`);
 }
 
+function refusalMessage(effects: string[]) {
+  return effects.find((e) => e.startsWith("THROW:"))?.slice("THROW:".length) ?? "";
+}
+
 function beforeRefusal(effects: string[]) {
   const i = effects.findIndex((e) => e.startsWith("THROW:"));
   return i === -1 ? effects : effects.slice(0, i);
@@ -136,6 +140,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
       const threw = run(config(agentId, ["reviewer-a"]), h, h.sender);
       report(`new PR, reviewer, agentId=${JSON.stringify(agentId)}`, h.effects);
       expect(threw).toBe(true);
+      expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
       expect(beforeRefusal(h.effects)).toEqual([]);
     });
   }
@@ -145,6 +150,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
     const threw = run(config("flint.ops", []), h, h.sender);
     report("new PR, no reviewers", h.effects);
     expect(threw).toBe(true);
+    expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
@@ -153,6 +159,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
     const threw = run(config("flint.ops", ["reviewer-a"]), h, h.sender);
     report("tracked PR", h.effects);
     expect(threw).toBe(true);
+    expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
@@ -161,6 +168,7 @@ describe("pollOnce refuses an invalid agentId before any effect", () => {
     const threw = run(config("flint.ops", ["reviewer-a"]), h, defaultMailSender);
     report("defaultMailSender", h.effects);
     expect(threw).toBe(true);
+    expect(refusalMessage(h.effects)).toStartWith("pulse: invalid agentId (signing agent)");
     expect(beforeRefusal(h.effects)).toEqual([]);
   });
 
