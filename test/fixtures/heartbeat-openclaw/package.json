@@ -1,1 +1,1 @@
-{"name":"heartbeat-openclaw-fixture","private":true,"version":"0.0.0","dependencies":{"openclaw":"2026.5.7"}}
+{"name":"heartbeat-openclaw-fixture","private":true,"version":"0.0.0","dependencies":{"openclaw":"2026.8.1"},"overrides":{"@modelcontextprotocol/sdk":"1.32.0","cross-spawn":"7.1.1","undici":"8.12.2","ws":"8.23.0","zod":"4.6.6"}}

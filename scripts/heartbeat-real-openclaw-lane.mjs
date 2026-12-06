@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const OPENCLAW_VERSION = "2026.5.7";
+export const OPENCLAW_VERSION = "2026.8.1";
 const AGENT = "agent-a";
 const TOKEN = "ci-lane-token";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");

@@ -66,9 +66,14 @@
   "overrides": {
     "express-rate-limit": "8.7.0",
     "jose": "6.2.12",
-    "hono": "4.13.10",
+    "hono": "4.13.16",
     "@opentelemetry/semantic-conventions": "1.43.0",
     "undici-types": "8.9.0",
-    "@babel/runtime": "7.29.7"
+    "@babel/runtime": "7.29.7",
+    "cross-spawn": "7.1.1",
+    "@modelcontextprotocol/sdk": "1.32.0",
+    "undici": "8.12.2",
+    "ws": "8.23.0",
+    "zod": "4.6.6"
   }
 }
