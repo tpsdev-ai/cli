@@ -1,7 +1,7 @@
 /** cli#1137: a suite that stops printing is killed, named, and leaves no process in the suite's process group. */
 import { describe, expect, test } from "bun:test";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO, SILENCE_LIMIT_MS, runSuite, silenceLimitMs } from "../../../scripts/test-suite.mjs";
@@ -116,8 +116,12 @@ function sleep600Pids(): Set<string> {
  * PIDs of processes whose argv is exactly `sleep <marker>`. A failed inspection
  * throws: unknown process state must never read as "nothing survived".
  */
-function markerPids(marker: string, env: Record<string, string | undefined> = process.env): number[] {
-  const res = spawnSync("ps", ["-eo", "pid=,args="], { encoding: "utf8", env });
+function markerPids(
+  marker: string,
+  env: Record<string, string | undefined> = process.env,
+  ps = "ps",
+): number[] {
+  const res = spawnSync(ps, ["-eo", "pid=,args="], { encoding: "utf8", env });
   expect(res.status, res.stderr ?? "").toBe(0);
   const pids: number[] = [];
   for (const line of (res.stdout ?? "").split("\n")) {
@@ -136,10 +140,10 @@ function processGroupOf(pid: number): number | null {
 }
 
 /** Kill every process with the marker, and its group when it is not this process's group. */
-function killMarkerAndGroup(marker: string): void {
+function killMarkerAndGroup(marker: string, ps = "ps"): void {
   let pids: number[] = [];
   try {
-    pids = markerPids(marker);
+    pids = markerPids(marker, process.env, ps);
   } catch {
     pids = [];
   }
@@ -237,7 +241,7 @@ describe("test-suite.mjs silence watchdog (cli#1137)", () => {
       expect(blocks, run.output).toHaveLength(1);
       const block = blocks[0];
       // The printed N is the measured silence, so allow CI jitter above 3 s while
-      // still rejecting a default-limit 60.
+      // still rejecting a default-limit 180.
       expect(block).toMatch(/no output for [3-9] s in fixture/);
       const lastLine = block.split("\n").find((line) => line.startsWith("test-suite: last output line:"));
       expect(lastLine).toBe("test-suite: last output line: BLOCKING-FIXTURE-LAST-LINE");
@@ -403,7 +407,15 @@ describe("test-suite.mjs removes its signal handlers (cli#1137)", () => {
 
   test("a spawn failure leaves the listener counts where they started", async () => {
     const before = SIGNALS.map((sig) => process.listenerCount(sig));
-    await expect(runSuiteInProcess(PASSING_FIXTURE, { missingCwd: true })).rejects.toThrow();
+    const root = mkdtempSync(join(tmpdir(), "cli1137-spawnfail-"));
+    const tempBase = join(root, "tmp");
+    mkdirSync(tempBase, { recursive: true });
+    try {
+      await expect(runSuiteInProcess(PASSING_FIXTURE, { missingCwd: true, tempBase })).rejects.toThrow();
+      expect(readdirSync(tempBase), "a failed spawn left its throwaway root behind").toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
     const after = SIGNALS.map((sig) => process.listenerCount(sig));
     expect(after).toEqual(before);
   }, 30_000);
@@ -421,7 +433,10 @@ describe("test-suite.mjs names an unavailable process listing (cli#1137)", () =>
         const blocks = diagnosticBlocks(run.output);
         expect(blocks, run.output).toHaveLength(1);
         expect(blocks[0]).toContain("(process list unavailable)");
+        const survivors = markerPids("600.571", process.env, "/bin/ps");
+        expect(survivors, `sleep 600.571 survived: ${survivors.join(", ")}`).toEqual([]);
       } finally {
+        killMarkerAndGroup("600.571", "/bin/ps");
         rmSync(run.dir, { recursive: true, force: true });
       }
     } finally {
@@ -444,7 +459,10 @@ describe("test-suite.mjs names an unavailable process listing (cli#1137)", () =>
         expect(blocks[0]).toContain("(process list unavailable)");
         // 3 s of silence + the 5 s ps timeout, with generous margin.
         expect(elapsed, run.output).toBeLessThanOrEqual(18_000);
+        const survivors = markerPids("600.572", process.env, "/bin/ps");
+        expect(survivors, `sleep 600.572 survived: ${survivors.join(", ")}`).toEqual([]);
       } finally {
+        killMarkerAndGroup("600.572", "/bin/ps");
         rmSync(run.dir, { recursive: true, force: true });
       }
     } finally {
@@ -462,7 +480,7 @@ describe("test-suite.mjs survivor checks reject an unknown listing (cli#1137)", 
       expect(await waitFor(() => markerPids(marker).length > 0, 5_000), `sleep ${marker} never appeared`).toBe(true);
       expect(() => markerPids(marker, { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` })).toThrow();
     } finally {
-      // This finally cleans up before its expect; the child pid is known without a listing.
+      // The child pid is known without a listing.
       if (child.pid) {
         try {
           process.kill(child.pid, "SIGKILL");
@@ -496,10 +514,28 @@ function startFixture(name: string, fixture: string, prefix: string) {
   return { child, dir, home, output: () => output };
 }
 
-/** Start the launcher under node on a fixture that runs `sleep <marker>`. */
-function startInterruptFixture(marker: string, prefix: string) {
-  const fixture = blockingFixture(marker).replace("BLOCKING-FIXTURE-LAST-LINE", "INTERRUPT-FIXTURE-STARTED");
-  return startFixture("interrupt", fixture, prefix);
+/**
+ * A fixture that spawns a same-group `sleep <marker>` and, on a cancel signal,
+ * records the signal it received in `signal-received` before exiting.
+ */
+function interruptFixture(marker: string): string {
+  return [
+    'import { test } from "bun:test";',
+    'import { spawn } from "node:child_process";',
+    'import { writeFileSync } from "node:fs";',
+    'const CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };',
+    "for (const [sig, code] of Object.entries(CODES)) {",
+    "  process.on(sig, () => {",
+    '    writeFileSync("signal-received", sig);',
+    "    process.exit(code);",
+    "  });",
+    "}",
+    'test("interrupt", async () => {',
+    `  spawn("sleep", ["${marker}"], { stdio: "ignore" });`,
+    "  await new Promise(() => {});",
+    "}, 600_000);",
+    "",
+  ].join("\n");
 }
 
 /** Resolve when the child exits, or with `timedOut` when the deadline passes first. */
@@ -522,19 +558,29 @@ function waitForExit(
 }
 
 async function interruptCase(sig: "SIGINT" | "SIGTERM" | "SIGHUP", marker: string, expectedCode: number) {
-  const run = startInterruptFixture(marker, `cli1137-${sig.toLowerCase()}-`);
+  const run = startFixture("interrupt", interruptFixture(marker), `cli1137-${sig.toLowerCase()}-`);
   try {
     expect(await waitFor(() => markerPids(marker).length > 0, 10_000), `sleep ${marker} never appeared: ${run.output()}`).toBe(true);
     const pid = run.child.pid;
     if (!pid) throw new Error("the launcher did not start");
+    const sentAt = performance.now();
     process.kill(pid, sig);
     const exited = await waitForExit(run.child, 10_000);
+    const sinceSignal = performance.now() - sentAt;
     expect(exited.timedOut, `the launcher did not exit after ${sig}: ${run.output()}`).toBe(false);
+    expect(sinceSignal, `the launcher did not exit before the 5 s escalation: ${run.output()}`).toBeLessThan(4_000);
     const gone = await waitFor(() => markerPids(marker).length === 0, 5_000);
     expect(gone, `sleep ${marker} survived ${sig}: ${markerPids(marker).join(", ")}`).toBe(true);
+    let received = "(none)";
+    try {
+      received = readFileSync(join(run.dir, "signal-received"), "utf8").trim();
+    } catch {
+      /* the fixture exited before it could record the signal */
+    }
+    expect(received, run.output()).toBe(sig);
     expect(exited.code, run.output()).toBe(expectedCode);
   } finally {
-    // This finally cleans up before its expect; a failed listing must not skip it.
+    // A failed listing must not skip cleanup.
     let pids: number[] = [];
     try {
       pids = markerPids(marker);
@@ -564,7 +610,10 @@ async function interruptCase(sig: "SIGINT" | "SIGTERM" | "SIGHUP", marker: strin
 }
 
 /** Run a fast suite through `runSuite` in this process, with its own throwaway root. */
-async function runSuiteInProcess(fixture: string, options: { missingCwd?: boolean } = {}): Promise<number> {
+async function runSuiteInProcess(
+  fixture: string,
+  options: { missingCwd?: boolean; tempBase?: string } = {},
+): Promise<number> {
   const dir = mkdtempSync(join(tmpdir(), "cli1137-inproc-"));
   const home = mkdtempSync(join(tmpdir(), "cli1137-inproc-home-"));
   writeFileSync(join(dir, "pass.test.ts"), fixture);
@@ -576,7 +625,7 @@ async function runSuiteInProcess(fixture: string, options: { missingCwd?: boolea
       cwd,
       env: { ...process.env, HOME: home },
       reportDir: join(dir, "reports"),
-      tempBase: dir,
+      tempBase: options.tempBase ?? dir,
     });
   } finally {
     rmSync(home, { recursive: true, force: true });
