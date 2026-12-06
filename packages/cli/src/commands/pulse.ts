@@ -524,6 +524,7 @@ export function pollOnce(
   const ghAgent = requireGhAgent(config);
   requireMergeAuthority(config);
   requireAuthor(config);
+  resolveAgentId(config);
   if (sender === defaultMailSender) requireSigningKey(resolveAgentId(config));
 
   for (const repo of config.repos) {

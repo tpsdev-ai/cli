@@ -17,13 +17,13 @@ const GATEWAY_RUNNING = { exitCode: null };
 
 describe("the OpenClaw version pin", () => {
   test("accepts the exact pin", () => {
-    expect(() => assertOpenClawVersion("OpenClaw 2026.5.7\n")).not.toThrow();
+    expect(() => assertOpenClawVersion("OpenClaw 2026.8.1\n")).not.toThrow();
   });
 
-  test.each(["2026.5.70", "2026.5.7-beta", "12026.5.7", ""])("refuses version %j", (version) => {
+  test.each(["2026.8.10", "2026.8.1-beta", "12026.8.1", ""])("refuses version %j", (version) => {
     const output = version ? `OpenClaw ${version}\n` : "";
     expect(() => assertOpenClawVersion(output)).toThrow(
-      `expected OpenClaw 2026.5.7, found: ${version || "(missing)"}`,
+      `expected OpenClaw 2026.8.1, found: ${version || "(missing)"}`,
     );
   });
 });
