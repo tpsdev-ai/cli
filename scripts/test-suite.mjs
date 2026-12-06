@@ -208,10 +208,13 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
 }
 
 /**
- * Run one suite. Resolves with the exit code the launcher uses: 130/143/129
- * after a forwarded SIGINT/SIGTERM/SIGHUP, 1 when the watchdog killed the
- * suite or the child ended on any other signal, otherwise the child's exit
- * code. The child's output is forwarded to this process AND written to the
+ * Run one suite. Resolves with the exit code the launcher uses. The child's
+ * result maps to 130/143/129 after a forwarded SIGINT/SIGTERM/SIGHUP, to 1 when
+ * the watchdog killed the suite or the child ended on any other signal, and
+ * otherwise to the child's exit code. It resolves 1 instead when the HOME guard
+ * records a ~/.tps change or the report paths are refused before sealing, and
+ * rejects on any other error while checking the report paths or sealing. The
+ * child's output is forwarded to this process AND written to the
  * suite's log, so the CI step's own log still shows the tests. The suite's OWN
  * report and log are deleted first: this run's report must be the one that gets read.
  */
