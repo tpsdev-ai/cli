@@ -54,8 +54,8 @@ export interface PulseConfig {
   repos: string[];
   reviewers: string[];
   /** GitHub logins whose approval of the PR's current head is required before
-   *  pulse reports `approved`. Unset or empty ⇒ every review on the head must be
-   *  an approval. */
+   *  pulse reports `approved`. Unset or empty: every reviewer's latest review on
+   *  the head must be APPROVED. */
   requiredApprovers?: string[];
   /** Who receives merge-ready and escalation mail. Configured; unset ⇒ the
    *  notification refuses (named error), never a hardcoded person. */
@@ -339,12 +339,17 @@ interface GhCommitStatus {
   state?: string;
 }
 
-/** Latest review state per user, restricted to the current head when the PR has one. */
-function latestReviewStateByUser(pr: GhPr, reviews: GhReview[]): Map<string, string> {
+/** Latest review state per user; by default restricted to the current head when the PR has one. */
+function latestReviewStateByUser(
+  pr: GhPr,
+  reviews: GhReview[],
+  options: { headOnly?: boolean } = {},
+): Map<string, string> {
+  const headOnly = options.headOnly ?? true;
   const headSha = pr.head?.sha;
   const latestByUser = new Map<string, string>();
   for (const r of reviews) {
-    if (headSha !== undefined && r.commit_id !== headSha) continue;
+    if (headOnly && headSha !== undefined && r.commit_id !== headSha) continue;
     latestByUser.set(r.user?.login ?? "unknown", r.state);
   }
   return latestByUser;
@@ -364,6 +369,7 @@ export function computePrState(
   if (states.some((s) => s === "CHANGES_REQUESTED")) return "changes-requested";
 
   if (requiredApprovers && requiredApprovers.length > 0) {
+    if (pr.head?.sha === undefined) return "reviewing";
     const everyRequiredApproved = requiredApprovers.every(
       (login) => latestByUser.get(login) === "APPROVED",
     );
@@ -574,7 +580,7 @@ export function pollOnce(
       }
 
       const computed = computePrState(pr, reviews, config.requiredApprovers);
-      const latestByUser = latestReviewStateByUser(pr, reviews);
+      const latestByUser = latestReviewStateByUser(pr, reviews, { headOnly: false });
       const configuredReviewers = config.reviewers;
       const missingReviews = configuredReviewers.filter((reviewer) => {
         const ghUser = reviewer.startsWith("tps-") ? reviewer : `tps-${reviewer}`;
