@@ -1,0 +1,1 @@
+- **pulse reports `reviewing`, not `opened` or `changes-requested`, when a PR's head commit is unknown and required approvers are configured**, and refuses a `requiredApprovers` config value that is not a list of GitHub logins.
