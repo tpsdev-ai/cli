@@ -1,0 +1,1 @@
+- **For open PRs with a nonempty `requiredApprovers` list, pulse reports `reviewing` when the head SHA is unavailable, before considering reviews.** `loadConfig` rejects a present `requiredApprovers` value unless it is an array of strings whose trimmed contents are nonempty.

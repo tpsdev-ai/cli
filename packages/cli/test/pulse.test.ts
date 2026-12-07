@@ -197,6 +197,24 @@ describe("computePrState", () => {
     ];
     expect(computePrState(pr, reviews, ["reviewer-a", "reviewer-b"])).toBe("reviewing");
   });
+
+  test("returns reviewing when requiredApprovers is set, the head sha is unknown and no reviews exist", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null };
+    expect(computePrState(pr, [], ["reviewer-a"])).toBe("reviewing");
+  });
+
+  test("returns reviewing when requiredApprovers is set, the head sha is unknown and an older commit requested changes", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null };
+    const reviews = [
+      { state: "CHANGES_REQUESTED", user: { login: "reviewer-b" }, commit_id: "head-old" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a"])).toBe("reviewing");
+  });
+
+  test("returns opened when requiredApprovers is unset, the head sha is unknown and no reviews exist", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null };
+    expect(computePrState(pr, [])).toBe("opened");
+  });
 });
 
 describe("handleTransition", () => {
@@ -739,6 +757,57 @@ describe("requiredApprovers through loadConfig", () => {
       else process.env.HOME = originalHome;
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("requiredApprovers shape through loadConfig", () => {
+  let root: string;
+  let savedHome: string | undefined;
+  beforeEach(() => {
+    savedHome = process.env.HOME;
+    root = mkdtempSync(join(tmpdir(), "pulse-config-"));
+    process.env.HOME = root;
+    mkdirSync(join(root, ".tps", "pulse"), { recursive: true });
+  });
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  test("a string requiredApprovers refuses at load with the named error", () => {
+    const config = makeConfig({ requiredApprovers: "tps-kern" } as unknown as Partial<PulseConfig>);
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a requiredApprovers list with an empty login refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: ["tps-kern", ""] });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a numeric entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: [42] } as unknown as Partial<PulseConfig>);
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a null entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: [null] } as unknown as Partial<PulseConfig>);
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a whitespace-only entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: ["tps-kern", " "] });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a valid requiredApprovers list loads", () => {
+    const config = makeConfig({ requiredApprovers: ["tps-kern", "tps-sherlock"] });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(loadConfig().requiredApprovers).toEqual(["tps-kern", "tps-sherlock"]);
   });
 });
 

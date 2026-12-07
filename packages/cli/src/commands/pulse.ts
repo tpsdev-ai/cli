@@ -127,6 +127,16 @@ function requireAuthor(config: PulseConfig): string {
   return config.author;
 }
 
+function requireRequiredApprovers(config: PulseConfig): void {
+  if (config.requiredApprovers === undefined) return;
+  const value: unknown = config.requiredApprovers;
+  if (!Array.isArray(value) || value.some((login) => typeof login !== "string" || !login.trim())) {
+    throw new Error(
+      "pulse: invalid requiredApprovers — set \"requiredApprovers\" in ~/.tps/pulse/config.json to a list of GitHub logins",
+    );
+  }
+}
+
 /** The configured signing principal, or the published default when unset. */
 export function resolveAgentId(config: PulseConfig): string {
   if (config.agentId === undefined) return PULSE_AGENT_ID;
@@ -209,6 +219,7 @@ export function loadConfig(): PulseConfig {
     ? { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(configPath(), "utf-8")) }
     : { ...DEFAULT_CONFIG };
   requireIdentities(config);
+  requireRequiredApprovers(config);
   return config;
 }
 
@@ -362,6 +373,8 @@ export function computePrState(
 ): PrState {
   if (pr.merged_at || pr.state === "closed") return "merged";
 
+  if (requiredApprovers && requiredApprovers.length > 0 && pr.head?.sha === undefined) return "reviewing";
+
   const latestByUser = latestReviewStateByUser(pr, reviews);
   if (reviews.length === 0) return "opened";
 
@@ -369,7 +382,6 @@ export function computePrState(
   if (states.some((s) => s === "CHANGES_REQUESTED")) return "changes-requested";
 
   if (requiredApprovers && requiredApprovers.length > 0) {
-    if (pr.head?.sha === undefined) return "reviewing";
     const everyRequiredApproved = requiredApprovers.every(
       (login) => latestByUser.get(login) === "APPROVED",
     );
