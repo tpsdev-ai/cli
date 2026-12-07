@@ -114,6 +114,89 @@ describe("computePrState", () => {
     const reviews = [{ state: "COMMENTED", user: { login: "sherlock" } }];
     expect(computePrState(pr, reviews)).toBe("reviewing");
   });
+
+  test("returns reviewing when a required approver has not approved the head", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a", "reviewer-b"])).toBe("reviewing");
+  });
+
+  test("returns approved when every required approver approved the head", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+      { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a", "reviewer-b"])).toBe("approved");
+  });
+
+  test("does not count an approval on an older commit", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+      { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-old" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a", "reviewer-b"])).not.toBe("approved");
+  });
+
+  test("returns approved for one head approval when requiredApprovers is unset", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews)).toBe("approved");
+  });
+
+  test("returns changes-requested when a required approver approves then requests changes on the head", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+      { state: "CHANGES_REQUESTED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a"])).toBe("changes-requested");
+  });
+
+  test("returns changes-requested when another user requests changes on the head", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+      { state: "CHANGES_REQUESTED", user: { login: "reviewer-b" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a"])).toBe("changes-requested");
+  });
+
+  test("does not count a required approval without a commit_id", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [{ state: "APPROVED", user: { login: "reviewer-a" } }];
+    expect(computePrState(pr, reviews, ["reviewer-a"])).toBe("reviewing");
+  });
+
+  test("returns approved for an empty requiredApprovers list with one head approval", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+    ];
+    expect(computePrState(pr, reviews, [])).toBe("approved");
+  });
+
+  test("does not count a review on an older commit when requiredApprovers is unset", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null, head: { sha: "head-a" } };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-old" },
+    ];
+    expect(computePrState(pr, reviews)).toBe("reviewing");
+  });
+
+  test("returns reviewing when requiredApprovers is set and the head sha is unknown", () => {
+    const pr = { number: 1, title: "t", state: "open", merged_at: null };
+    const reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-old" },
+      { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-old" },
+    ];
+    expect(computePrState(pr, reviews, ["reviewer-a", "reviewer-b"])).toBe("reviewing");
+  });
 });
 
 describe("handleTransition", () => {
@@ -358,6 +441,194 @@ describe("pollOnce", () => {
     expect(calls[0].body).toContain("merge-ready");
   });
 
+  test("sends no merge-ready mail while a required approver has not approved the head", () => {
+    const config = makeConfig({ requiredApprovers: ["reviewer-a", "reviewer-b"] });
+    const { calls, sender } = trackMails();
+    const instance = makeInstance({
+      state: "reviewing",
+      prNumber: 10,
+      repo: "tpsdev-ai/cli",
+      title: "Add feature",
+    });
+    const state = makeState({ "pr:tpsdev-ai/cli#10": instance });
+
+    const runner: SyncRunner = (_cmd, args) => {
+      const endpoint = args[2];
+      if (endpoint?.includes("/pulls?")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { number: 10, title: "Add feature", state: "open", merged_at: null, user: { login: "anvil" }, head: { sha: "head-a" }, requested_reviewers: [] },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/reviews")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-a" },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/status")) {
+        return { status: 0, stdout: JSON.stringify({ state: "success" }), stderr: "" } as ReturnType<SyncRunner>;
+      }
+      return { status: 0, stdout: "[]", stderr: "" } as ReturnType<SyncRunner>;
+    };
+
+    pollOnce(config, state, runner, sender);
+
+    expect(instance.state).toBe("reviewing");
+    expect(calls.filter((c) => c.body.includes("MERGE READY")).length).toBe(0);
+  });
+
+  test("sends no merge-ready notice of either form when the head sha is unknown", () => {
+    const config = makeConfig({ requiredApprovers: ["reviewer-a", "reviewer-b"] });
+    const { calls, sender } = trackMails();
+    const instance = makeInstance({
+      state: "reviewing",
+      prNumber: 10,
+      repo: "tpsdev-ai/cli",
+      title: "Add feature",
+    });
+    const state = makeState({ "pr:tpsdev-ai/cli#10": instance });
+
+    const runner: SyncRunner = (_cmd, args) => {
+      const endpoint = args[2];
+      if (endpoint?.includes("/pulls?")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { number: 10, title: "Add feature", state: "open", merged_at: null, user: { login: "author-bot" }, requested_reviewers: [] },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/reviews")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-old" },
+            { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-old" },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      return { status: 0, stdout: "[]", stderr: "" } as ReturnType<SyncRunner>;
+    };
+
+    pollOnce(config, state, runner, sender);
+
+    expect(instance.state).toBe("reviewing");
+    expect(calls.filter((c) => c.body.startsWith("MERGE READY")).length).toBe(0);
+    expect(calls.filter((c) => c.body.includes("is merge-ready")).length).toBe(0);
+  });
+
+  test("sends the two merge-ready notices only after the second required approval", () => {
+    const config = makeConfig({ requiredApprovers: ["reviewer-a", "reviewer-b"] });
+    const { calls, sender } = trackMails();
+    const instance = makeInstance({
+      state: "reviewing",
+      prNumber: 10,
+      repo: "tpsdev-ai/cli",
+      title: "Add feature",
+    });
+    const state = makeState({ "pr:tpsdev-ai/cli#10": instance });
+
+    let reviews = [{ state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" }];
+    const runner: SyncRunner = (_cmd, args) => {
+      const endpoint = args[2];
+      if (endpoint?.includes("/pulls?")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { number: 10, title: "Add feature", state: "open", merged_at: null, user: { login: "author-bot" }, head: { sha: "head-a" }, requested_reviewers: [] },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/reviews")) {
+        return { status: 0, stdout: JSON.stringify(reviews), stderr: "" } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/status")) {
+        return { status: 0, stdout: JSON.stringify({ state: "success" }), stderr: "" } as ReturnType<SyncRunner>;
+      }
+      return { status: 0, stdout: "[]", stderr: "" } as ReturnType<SyncRunner>;
+    };
+
+    pollOnce(config, state, runner, sender);
+
+    expect(instance.state).toBe("reviewing");
+    expect(calls.filter((c) => c.body.includes("is merge-ready")).length).toBe(0);
+    expect(calls.filter((c) => c.body.startsWith("MERGE READY")).length).toBe(0);
+
+    reviews = [
+      { state: "APPROVED", user: { login: "reviewer-a" }, commit_id: "head-a" },
+      { state: "APPROVED", user: { login: "reviewer-b" }, commit_id: "head-a" },
+    ];
+    pollOnce(config, state, runner, sender);
+
+    expect(instance.state).toBe("approved");
+    expect(
+      calls.filter((c) => c.body === "PR #10 is merge-ready: Add feature (tpsdev-ai/cli)").length,
+    ).toBe(1);
+    expect(
+      calls.filter(
+        (c) => c.body === "MERGE READY: PR #10 — required approvals in, CI green. Repo: tpsdev-ai/cli",
+      ).length,
+    ).toBe(1);
+  });
+
+  test("a re-push sends no reminder or escalation from reviews on the old head", () => {
+    const config = makeConfig();
+    const { calls, sender } = trackMails();
+    const threeHoursAgo = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+    const instance = makeInstance({
+      state: "reviewing",
+      prNumber: 10,
+      repo: "tpsdev-ai/cli",
+      title: "Add feature",
+      reviewRequestedAt: threeHoursAgo,
+      lastRemindedAt: undefined,
+      escalatedAt: undefined,
+    });
+    const state = makeState({ "pr:tpsdev-ai/cli#10": instance });
+
+    const runner: SyncRunner = (_cmd, args) => {
+      const endpoint = args[2];
+      if (endpoint?.includes("/pulls?")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { number: 10, title: "Add feature", state: "open", merged_at: null, user: { login: "author-bot" }, head: { sha: "head-new" }, requested_reviewers: [] },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/reviews")) {
+        return {
+          status: 0,
+          stdout: JSON.stringify([
+            { state: "APPROVED", user: { login: "tps-sherlock" }, commit_id: "head-old" },
+            { state: "APPROVED", user: { login: "tps-kern" }, commit_id: "head-old" },
+          ]),
+          stderr: "",
+        } as ReturnType<SyncRunner>;
+      }
+      if (endpoint?.includes("/status")) {
+        return { status: 0, stdout: JSON.stringify({ state: "success" }), stderr: "" } as ReturnType<SyncRunner>;
+      }
+      return { status: 0, stdout: "[]", stderr: "" } as ReturnType<SyncRunner>;
+    };
+
+    pollOnce(config, state, runner, sender);
+
+    expect(calls.filter((c) => c.body.startsWith("ESCALATE")).length).toBe(0);
+    expect(calls.filter((c) => c.body.startsWith("Reminder:")).length).toBe(0);
+  });
+
   test("gh api failure for one PR does not stop others", () => {
     const config = makeConfig();
     const { calls, sender } = trackMails();
@@ -399,6 +670,77 @@ describe("pollOnce", () => {
 // ---------------------------------------------------------------------------
 // pruneState
 // ---------------------------------------------------------------------------
+
+describe("requiredApprovers through loadConfig", () => {
+  test("a config file's required approvers gate merge-ready mail", () => {
+    const originalHome = process.env.HOME;
+    const home = mkdtempSync(join(tmpdir(), "pulse-config-"));
+    try {
+      mkdirSync(join(home, ".tps", "pulse"), { recursive: true });
+      writeFileSync(
+        join(home, ".tps", "pulse", "config.json"),
+        JSON.stringify({
+          repos: ["tpsdev-ai/cli"],
+          reviewers: ["reviewer-a"],
+          mergeAuthority: "merge-bot",
+          author: "author-bot",
+          ghAgent: "gh-agent",
+          requiredApprovers: ["tps-kern", "tps-sherlock"],
+        }),
+        "utf-8",
+      );
+      process.env.HOME = home;
+
+      const config = loadConfig();
+      expect(config.requiredApprovers).toEqual(["tps-kern", "tps-sherlock"]);
+
+      const { calls, sender } = trackMails();
+      const instance = makeInstance({
+        state: "reviewing",
+        prNumber: 10,
+        repo: "tpsdev-ai/cli",
+        title: "Add feature",
+      });
+      const state = makeState({ "pr:tpsdev-ai/cli#10": instance });
+
+      const runner: SyncRunner = (_cmd, args) => {
+        const endpoint = args[2];
+        if (endpoint?.includes("/pulls?")) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              { number: 10, title: "Add feature", state: "open", merged_at: null, user: { login: "author-bot" }, head: { sha: "head-a" }, requested_reviewers: [] },
+            ]),
+            stderr: "",
+          } as ReturnType<SyncRunner>;
+        }
+        if (endpoint?.includes("/reviews")) {
+          return {
+            status: 0,
+            stdout: JSON.stringify([
+              { state: "APPROVED", user: { login: "tps-kern" }, commit_id: "head-a" },
+            ]),
+            stderr: "",
+          } as ReturnType<SyncRunner>;
+        }
+        if (endpoint?.includes("/status")) {
+          return { status: 0, stdout: JSON.stringify({ state: "success" }), stderr: "" } as ReturnType<SyncRunner>;
+        }
+        return { status: 0, stdout: "[]", stderr: "" } as ReturnType<SyncRunner>;
+      };
+
+      pollOnce(config, state, runner, sender);
+
+      expect(instance.state).toBe("reviewing");
+      expect(calls.filter((c) => c.body.startsWith("MERGE READY")).length).toBe(0);
+      expect(calls.filter((c) => c.body.includes("is merge-ready")).length).toBe(0);
+    } finally {
+      if (originalHome === undefined) delete process.env.HOME;
+      else process.env.HOME = originalHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("pruneState", () => {
   function makeTerminalInstance(state: PrState, daysOld: number): PrInstance {
