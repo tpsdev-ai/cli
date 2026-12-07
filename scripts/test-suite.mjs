@@ -80,7 +80,7 @@
  * reports). A caller's `--reporter=<name>` is passed on, and the launcher then
  * adds none of its own reporter flags.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -107,6 +107,46 @@ export const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
  * (cli#430). Passed to `bun --preload`, so it loads before any test module.
  */
 export const HOME_ISOLATION_PRELOAD = join(REPO, "scripts", "home-isolation-preload.ts");
+
+/**
+ * The no-output watchdog's default (cli#1137). The longest gap between two
+ * output lines in a green run of the Unit & Integration Tests job is 16.3 s,
+ * so 180 s is more than 10x margin. TPS_TEST_SILENCE_MS may only LOWER it: a
+ * value above the default is clamped back to the default, so the override can
+ * neither raise nor disable the limit (a missing, non-numeric or non-positive
+ * value is the default too).
+ */
+export const SILENCE_LIMIT_MS = 180_000;
+
+/** The watchdog limit for one run, from TPS_TEST_SILENCE_MS, never above the default. */
+export function silenceLimitMs(env = process.env) {
+  const raw = env.TPS_TEST_SILENCE_MS;
+  if (raw === undefined || raw === "") return SILENCE_LIMIT_MS;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return SILENCE_LIMIT_MS;
+  const limit = Math.floor(value);
+  if (limit <= 0) return SILENCE_LIMIT_MS;
+  return Math.min(limit, SILENCE_LIMIT_MS);
+}
+
+/**
+ * The processes in a suite's child's process group (`pgid`). The child is
+ * spawned detached, so it leads its own group; this listing keeps only rows
+ * whose pgid is that group, read from `ps`. If it
+ * fails or times out, the block says so rather than printing an unfiltered
+ * listing.
+ */
+function silenceProcessTree(pgid) {
+  const group = String(pgid);
+  const table = spawnSync("ps", ["-ww", "-eo", "pid,ppid,pgid,etime,stat,args"], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  if (table.error || table.status !== 0 || !table.stdout) return "(process list unavailable)";
+  const [header, ...rows] = table.stdout.split("\n");
+  const inGroup = rows.filter((row) => row.trim().split(/\s+/)[2] === group);
+  return [header, ...inGroup].join("\n");
+}
 
 /** The in-repo report directory, used unless TPS_TEST_REPORT_DIR is set. */
 export const DEFAULT_REPORT_DIR = join(REPO, "test-reports");
@@ -169,10 +209,18 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
 }
 
 /**
- * Run one suite. Resolves with the child's exit code (1 for a signal). The
- * child's output is forwarded to this process AND written to the suite's log,
- * so the CI step's own log still shows the tests. The suite's OWN report and log
- * are deleted first: this run's report must be the one that gets read.
+ * Run one suite. A watchdog kill or a recorded HOME-guard change fails the
+ * suite. Two cancellation
+ * paths exit this process instead of settling: when SIGINT/SIGTERM/SIGHUP
+ * reaches the launcher it calls process.exit with that signal's code if no
+ * child was spawned, or if the child's close event has not arrived about seven
+ * seconds later (SIGKILL to the group after five seconds, then two more), for
+ * example because a descendant keeps the output pipe open. The
+ * child's output is forwarded to this process AND written to the
+ * suite's log, so the CI step's own log still shows the tests. A watchdog kill
+ * is the same shape: if the suite's output does not close within 2 s of the
+ * watchdog's group kill, the launcher exits 1. The suite's OWN
+ * report and log are deleted first: this run's report must be the one that gets read.
  */
 export function runSuite({
   suite,
@@ -242,22 +290,151 @@ export function runSuite({
     ...(reporters.length ? [] : ["--reporter=junit", `--reporter-outfile=${xml}`]),
     ...args,
   ];
-  const child = spawn("bun", bunArgs, { cwd, env: childEnv });
+  // cli#1137: the child leads its own process group (`detached`), so a kill or a
+  // forwarded cancel signal reaches every process still in the suite's process
+  // group.
+  const child = spawn("bun", bunArgs, { cwd, env: childEnv, detached: true });
+
+  // cli#1137: forward SIGINT/SIGTERM/SIGHUP to the suite's process group. A
+  // detached child survives the supervisor's default termination unless the
+  // signal is forwarded, so without this a Ctrl-C left the suite running.
+  const CANCEL_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+  let cancelSignal = null;
+  let forceKillTimer = null;
+  let watchdogExitTimer = null;
+  const signalHandlers = new Map();
+  const killGroup = (sig) => {
+    if (!child.pid) return;
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      try {
+        child.kill(sig);
+      } catch {
+        /* the child and its group are already gone */
+      }
+    }
+  };
+  const removeSignalHandlers = () => {
+    for (const [sig, handler] of signalHandlers) process.off(sig, handler);
+    signalHandlers.clear();
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer);
+      forceKillTimer = null;
+    }
+  };
+  for (const [sig, exitCode] of Object.entries(CANCEL_SIGNALS)) {
+    const handler = () => {
+      if (cancelSignal) return;
+      cancelSignal = sig;
+      if (!child.pid) {
+        removeSignalHandlers();
+        process.exit(exitCode);
+      }
+      killGroup(sig);
+      forceKillTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        // If SIGKILL does not produce a close event promptly, still leave non-zero.
+        forceKillTimer = setTimeout(() => process.exit(exitCode), 2_000);
+      }, 5_000);
+    };
+    signalHandlers.set(sig, handler);
+    process.on(sig, handler);
+  }
+
+  // cli#1137: the no-output watchdog. Every chunk from stdout or stderr counts
+  // as output; the tail of the output is kept so the kill block can name the
+  // last line.
+  const silenceLimit = silenceLimitMs(env);
+  let lastOutputAt = Date.now();
+  let tail = "";
+  let silenceKilled = false;
+  const lastOutputLine = () => {
+    const lines = tail.split(/\r?\n/).map((line) => line.trimEnd());
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].length > 0) return lines[i];
+    }
+    return "(none)";
+  };
+  const watchdog = setInterval(() => {
+    if (silenceKilled) return;
+    const quietFor = Date.now() - lastOutputAt;
+    if (quietFor < silenceLimit) return;
+    silenceKilled = true;
+    const block = [
+      "",
+      `test-suite: no output for ${Math.floor(quietFor / 1000)} s in ${suite} \u2014 killed`,
+      `test-suite: last output line: ${lastOutputLine()}`,
+      "test-suite: processes in the suite's process group:",
+      silenceProcessTree(child.pid),
+      "test-suite: end of diagnostic",
+      "",
+    ].join("\n");
+    process.stderr.write(block);
+    logStream.write(block);
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* the child and its group are already gone */
+      }
+    }
+    // cli#1137: a descendant that escaped the group can hold the output pipe
+    // open, so `close` may never fire. Leave non-zero shortly after the kill.
+    watchdogExitTimer = setTimeout(() => process.exit(1), 2_000);
+  }, 250);
+
+  const noteOutput = (chunk) => {
+    lastOutputAt = Date.now();
+    tail = (tail + chunk.toString("utf8")).slice(-8192);
+  };
   child.stdout?.on("data", (chunk) => {
+    noteOutput(chunk);
     process.stdout.write(chunk);
     logStream.write(chunk);
   });
   child.stderr?.on("data", (chunk) => {
+    noteOutput(chunk);
     process.stderr.write(chunk);
     logStream.write(chunk);
   });
   return new Promise((resolveExit, rejectExit) => {
     child.on("error", (err) => {
+      clearInterval(watchdog);
+      if (watchdogExitTimer) {
+        clearTimeout(watchdogExitTimer);
+        watchdogExitTimer = null;
+      }
+      removeSignalHandlers();
+      // A failed spawn has no pid: this handler owns cleanup, including the
+      // throwaway root.
+      try {
+        rmSync(isoRoot, { recursive: true, force: true });
+      } catch {
+        /* best effort */
+      }
       logStream.end();
       rejectExit(err);
     });
     child.on("close", (code) => {
-      let exitCode = code ?? 1;
+      // A failed spawn has no pid; its error handler already cleaned up.
+      if (child.pid === undefined) return;
+      clearInterval(watchdog);
+      if (watchdogExitTimer) {
+        clearTimeout(watchdogExitTimer);
+        watchdogExitTimer = null;
+      }
+      // cli#1137: a cancel's leader can close on the forwarded signal while a
+      // same-group descendant that ignores it survives. Kill the group before
+      // clearing the escalation timer and handlers, so the descendant cannot
+      // outlive the launcher.
+      if (cancelSignal) killGroup("SIGKILL");
+      removeSignalHandlers();
+      // Choose the cancellation or child result before applying the HOME and
+      // report-path guards.
+      let exitCode = cancelSignal ? CANCEL_SIGNALS[cancelSignal] : silenceKilled ? 1 : (code ?? 1);
       // cli#430: compare the ~/.tps snapshot before/after. A recorded metadata
       // difference is reported and fails the lane even when every test passed (a
       // diagnostic — see scripts/test-home-guard.mjs for what it can miss).
