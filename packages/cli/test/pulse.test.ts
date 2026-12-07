@@ -786,6 +786,24 @@ describe("requiredApprovers shape through loadConfig", () => {
     expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
   });
 
+  test("a numeric entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: [42] } as unknown as Partial<PulseConfig>);
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a null entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: [null] } as unknown as Partial<PulseConfig>);
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
+  test("a whitespace-only entry in requiredApprovers refuses at load", () => {
+    const config = makeConfig({ requiredApprovers: ["tps-kern", " "] });
+    writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));
+    expect(() => loadConfig()).toThrow(/invalid requiredApprovers/);
+  });
+
   test("a valid requiredApprovers list loads", () => {
     const config = makeConfig({ requiredApprovers: ["tps-kern", "tps-sherlock"] });
     writeFileSync(join(root, ".tps", "pulse", "config.json"), JSON.stringify(config));

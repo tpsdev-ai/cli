@@ -1,1 +1,1 @@
-- **pulse reports `reviewing`, not `opened` or `changes-requested`, when a PR's head commit is unknown and required approvers are configured**, and refuses a `requiredApprovers` config value that is not a list of GitHub logins.
+- **For open PRs with a nonempty `requiredApprovers` list, pulse reports `reviewing` when the head SHA is unavailable, before considering reviews.** `loadConfig` rejects a present `requiredApprovers` value unless it is an array of strings whose trimmed contents are nonempty.

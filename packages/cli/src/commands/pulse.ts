@@ -382,7 +382,6 @@ export function computePrState(
   if (states.some((s) => s === "CHANGES_REQUESTED")) return "changes-requested";
 
   if (requiredApprovers && requiredApprovers.length > 0) {
-    if (pr.head?.sha === undefined) return "reviewing";
     const everyRequiredApproved = requiredApprovers.every(
       (login) => latestByUser.get(login) === "APPROVED",
     );
