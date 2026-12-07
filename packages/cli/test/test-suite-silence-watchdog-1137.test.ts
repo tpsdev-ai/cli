@@ -440,6 +440,39 @@ describe("test-suite.mjs exits when a cancel cannot settle (cli#1137)", () => {
   }, 40_000);
 });
 
+describe("test-suite.mjs exits when a watchdog kill cannot close the output (cli#1137)", () => {
+  test("the launcher exits 1 about 2 s after the watchdog kills the group while a descendant that escaped the group holds the output pipe open", async () => {
+    const marker = "600.454";
+    const fixture = [
+      'import { test } from "bun:test";',
+      'import { spawn } from "node:child_process";',
+      'test("leader", async () => {',
+      `  spawn("sh", ["-c", "exec sleep ${marker}"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });`,
+      "  await new Promise((resolve) => setTimeout(resolve, 600_000));",
+      "}, 600_000);",
+      "",
+    ].join("\n");
+    const run = startFixture("watchdog-backstop", fixture, "cli1137-watchdog-backstop-", { TPS_TEST_SILENCE_MS: "3000" });
+    try {
+      expect(await waitFor(() => markerPids(marker).length > 0, 10_000), `sleep ${marker} never appeared: ${run.output()}`).toBe(true);
+      const exited = await waitForExit(run.child, 15_000);
+      const elapsed = performance.now() - run.startedAt;
+      // 3 s silence limit, one 250 ms watchdog tick, then the 2 s backstop.
+      expect(exited.timedOut, `the launcher did not exit after the watchdog kill: ${run.output()}`).toBe(false);
+      expect(exited.code, run.output()).toBe(1);
+      expect(elapsed, `the launcher exited before the 3 s limit + 2 s backstop: ${run.output()}`).toBeGreaterThanOrEqual(4_800);
+      expect(elapsed, `the launcher overran the 3 s limit + 2 s backstop bound: ${run.output()}`).toBeLessThanOrEqual(9_000);
+      expect(diagnosticBlocks(run.output()).length, `the watchdog diagnostic is missing: ${run.output()}`).toBeGreaterThanOrEqual(1);
+    } finally {
+      killMarkerAndGroup(marker);
+      killLauncher(run.child);
+      rmSync(run.home, { recursive: true, force: true });
+      rmSync(run.dir, { recursive: true, force: true });
+    }
+    expect(await waitFor(() => markerPids(marker).length === 0, 5_000), `sleep ${marker} outlived the test`).toBe(true);
+  }, 40_000);
+});
+
 describe("test-suite.mjs removes its signal handlers (cli#1137)", () => {
   const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 
@@ -541,15 +574,16 @@ describe("test-suite.mjs survivor checks reject an unknown listing (cli#1137)", 
 });
 
 /** Start the launcher under node on a fixture. */
-function startFixture(name: string, fixture: string, prefix: string) {
+function startFixture(name: string, fixture: string, prefix: string, extraEnv: Record<string, string> = {}) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   const home = mkdtempSync(join(tmpdir(), `${prefix}home-`));
   writeFileSync(join(dir, `${name}.test.ts`), fixture);
   const child = spawn("node", [LAUNCHER, "fixture", `./${name}.test.ts`], {
     cwd: dir,
-    env: { ...process.env, HOME: home, TPS_TEST_REPORT_DIR: join(dir, "reports") },
+    env: { ...process.env, ...extraEnv, HOME: home, TPS_TEST_REPORT_DIR: join(dir, "reports") },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  const startedAt = performance.now();
   let output = "";
   child.stdout?.on("data", (chunk) => {
     output += chunk.toString("utf8");
@@ -557,7 +591,7 @@ function startFixture(name: string, fixture: string, prefix: string) {
   child.stderr?.on("data", (chunk) => {
     output += chunk.toString("utf8");
   });
-  return { child, dir, home, output: () => output };
+  return { child, dir, home, startedAt, output: () => output };
 }
 
 /**
@@ -731,6 +765,8 @@ describe("test-suite.mjs silence limit override (cli#1137)", () => {
   test("a lower override is honoured and an unusable one falls back to the default", () => {
     expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "3000" })).toBe(3000);
     expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "0" })).toBe(SILENCE_LIMIT_MS);
+    expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "0.5" })).toBe(SILENCE_LIMIT_MS);
+    expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "0.999" })).toBe(SILENCE_LIMIT_MS);
     expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "-1" })).toBe(SILENCE_LIMIT_MS);
     expect(silenceLimitMs({ TPS_TEST_SILENCE_MS: "not-a-number" })).toBe(SILENCE_LIMIT_MS);
   });

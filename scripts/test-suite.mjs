@@ -123,8 +123,10 @@ export function silenceLimitMs(env = process.env) {
   const raw = env.TPS_TEST_SILENCE_MS;
   if (raw === undefined || raw === "") return SILENCE_LIMIT_MS;
   const value = Number(raw);
-  if (!Number.isFinite(value) || value <= 0) return SILENCE_LIMIT_MS;
-  return Math.min(Math.floor(value), SILENCE_LIMIT_MS);
+  if (!Number.isFinite(value)) return SILENCE_LIMIT_MS;
+  const limit = Math.floor(value);
+  if (limit <= 0) return SILENCE_LIMIT_MS;
+  return Math.min(limit, SILENCE_LIMIT_MS);
 }
 
 /**
@@ -215,7 +217,9 @@ export function sealReport(suite, reportDir = REPORT_DIR) {
  * seconds later (SIGKILL to the group after five seconds, then two more), for
  * example because a descendant keeps the output pipe open. The
  * child's output is forwarded to this process AND written to the
- * suite's log, so the CI step's own log still shows the tests. The suite's OWN
+ * suite's log, so the CI step's own log still shows the tests. A watchdog kill
+ * is the same shape: if the suite's output does not close within 2 s of the
+ * watchdog's group kill, the launcher exits 1. The suite's OWN
  * report and log are deleted first: this run's report must be the one that gets read.
  */
 export function runSuite({
@@ -297,6 +301,7 @@ export function runSuite({
   const CANCEL_SIGNALS = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
   let cancelSignal = null;
   let forceKillTimer = null;
+  let watchdogExitTimer = null;
   const signalHandlers = new Map();
   const killGroup = (sig) => {
     if (!child.pid) return;
@@ -376,6 +381,9 @@ export function runSuite({
         /* the child and its group are already gone */
       }
     }
+    // cli#1137: a descendant that escaped the group can hold the output pipe
+    // open, so `close` may never fire. Leave non-zero shortly after the kill.
+    watchdogExitTimer = setTimeout(() => process.exit(1), 2_000);
   }, 250);
 
   const noteOutput = (chunk) => {
@@ -395,6 +403,10 @@ export function runSuite({
   return new Promise((resolveExit, rejectExit) => {
     child.on("error", (err) => {
       clearInterval(watchdog);
+      if (watchdogExitTimer) {
+        clearTimeout(watchdogExitTimer);
+        watchdogExitTimer = null;
+      }
       removeSignalHandlers();
       // A failed spawn has no pid: this handler owns cleanup, including the
       // throwaway root.
@@ -410,6 +422,10 @@ export function runSuite({
       // A failed spawn has no pid; its error handler already cleaned up.
       if (child.pid === undefined) return;
       clearInterval(watchdog);
+      if (watchdogExitTimer) {
+        clearTimeout(watchdogExitTimer);
+        watchdogExitTimer = null;
+      }
       // cli#1137: a cancel's leader can close on the forwarded signal while a
       // same-group descendant that ignores it survives. Kill the group before
       // clearing the escalation timer and handlers, so the descendant cannot
