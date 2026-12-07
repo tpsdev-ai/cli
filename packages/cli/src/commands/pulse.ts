@@ -53,6 +53,10 @@ export interface PulseState {
 export interface PulseConfig {
   repos: string[];
   reviewers: string[];
+  /** GitHub logins whose approval of the PR's current head is required before
+   *  pulse reports `approved`. Unset or empty ⇒ every review on the head must be
+   *  an approval. */
+  requiredApprovers?: string[];
   /** Who receives merge-ready and escalation mail. Configured; unset ⇒ the
    *  notification refuses (named error), never a hardcoded person. */
   mergeAuthority?: string;
@@ -317,6 +321,7 @@ function sendMail(to: string, body: string, config: PulseConfig, sender: MailSen
 interface GhReview {
   state: string;
   user?: { login?: string };
+  commit_id?: string;
 }
 
 interface GhPr {
@@ -334,20 +339,37 @@ interface GhCommitStatus {
   state?: string;
 }
 
-export function computePrState(pr: GhPr, reviews: GhReview[]): PrState {
-  if (pr.merged_at || pr.state === "closed") return "merged";
-
-  // Deduplicate reviews: keep last review per user
+/** Latest review state per user, restricted to the current head when the PR has one. */
+function latestReviewStateByUser(pr: GhPr, reviews: GhReview[]): Map<string, string> {
+  const headSha = pr.head?.sha;
   const latestByUser = new Map<string, string>();
   for (const r of reviews) {
-    const user = r.user?.login ?? "unknown";
-    latestByUser.set(user, r.state);
+    if (headSha !== undefined && r.commit_id !== headSha) continue;
+    latestByUser.set(r.user?.login ?? "unknown", r.state);
   }
+  return latestByUser;
+}
 
+export function computePrState(
+  pr: GhPr,
+  reviews: GhReview[],
+  requiredApprovers?: string[],
+): PrState {
+  if (pr.merged_at || pr.state === "closed") return "merged";
+
+  const latestByUser = latestReviewStateByUser(pr, reviews);
   if (reviews.length === 0) return "opened";
 
   const states = [...latestByUser.values()];
   if (states.some((s) => s === "CHANGES_REQUESTED")) return "changes-requested";
+
+  if (requiredApprovers && requiredApprovers.length > 0) {
+    const everyRequiredApproved = requiredApprovers.every(
+      (login) => latestByUser.get(login) === "APPROVED",
+    );
+    return everyRequiredApproved ? "approved" : "reviewing";
+  }
+
   if (states.every((s) => s === "APPROVED") && states.length > 0) return "approved";
 
   return "reviewing";
@@ -551,9 +573,8 @@ export function pollOnce(
         continue;
       }
 
-      const computed = computePrState(pr, reviews);
-      const latestByUser = new Map<string, string>();
-      for (const r of reviews) latestByUser.set(r.user?.login ?? "unknown", r.state);
+      const computed = computePrState(pr, reviews, config.requiredApprovers);
+      const latestByUser = latestReviewStateByUser(pr, reviews);
       const configuredReviewers = config.reviewers;
       const missingReviews = configuredReviewers.filter((reviewer) => {
         const ghUser = reviewer.startsWith("tps-") ? reviewer : `tps-${reviewer}`;
@@ -630,7 +651,7 @@ export function pollOnce(
       if (instance.state === "approved" && ciGreen && !instance.mergeReadyNotifiedAt) {
         sendMail(
           requireMergeAuthority(config),
-          `MERGE READY: PR #${instance.prNumber} — all reviews in, CI green. Repo: ${instance.repo}`,
+          `MERGE READY: PR #${instance.prNumber} — required approvals in, CI green. Repo: ${instance.repo}`,
           config,
           sender,
         );
