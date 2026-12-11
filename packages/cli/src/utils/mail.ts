@@ -1887,14 +1887,22 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
 
 /**
  * Re-drive every dlq/ entry whose sidecar class is RETRYABLE through promote().
- * Returns the entries it promoted.
+ * Returns the entries it promoted. An entry whose promote() throws is logged and
+ * left in dlq/ for a later pass, so the entries already committed to cur/ are
+ * still returned (cli#1146).
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
   const promoted: PromoteOk[] = [];
   for (const f of listMessageFiles(dlqDir)) {
     const side = readReasonSidecar(dlqDir, f);
     if (!side || !RETRYABLE_REJECT_CLASSES.has(side.cls)) continue;
-    const result = await promote(agent, join(dlqDir, f), verify);
+    let result: PromoteResult;
+    try {
+      result = await promote(agent, join(dlqDir, f), verify);
+    } catch (err) {
+      console.error(`[mail] re-drive of ${f} failed; left in dlq/ for a later pass: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
     if (result.ok) promoted.push(result);
   }
   return promoted;
