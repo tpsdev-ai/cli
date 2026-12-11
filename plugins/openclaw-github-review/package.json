@@ -59,10 +59,12 @@
     "@modelcontextprotocol/sdk": "1.32.0",
     "body-parser": "2.4.0",
     "cross-spawn": "7.1.1",
+    "css-what": "8.1.0",
     "fast-uri": "3.1.9",
     "hono": "4.13.16",
     "ip-address": "10.7.4",
     "qs": "6.16.1",
+    "tar": "8.1.2",
     "undici": "8.12.2",
     "ws": "8.23.0",
     "zod": "4.6.6"
