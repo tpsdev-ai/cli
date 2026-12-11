@@ -20,6 +20,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   mock.restore();
+});
+afterEach(() => {
   if (oldMail === undefined) delete process.env.TPS_MAIL_DIR; else process.env.TPS_MAIL_DIR = oldMail;
   fs.rmSync(root, { recursive: true, force: true });
 });
