@@ -26,41 +26,49 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("a promote() throw on a later dlq entry does not strand an earlier entry already committed to cur/ (cli#1146)", async () => {
+test("a promote() throw on one dlq entry leaves it in dlq/ while the entries before and after it reach cur/ and the caller (cli#1146)", async () => {
   const inbox = getInbox("kern");
   fs.mkdirSync(inbox.dlq, { recursive: true });
-  for (const body of ["first", "second"]) {
+  const bodyOf = new Map<string, string>();
+  for (const body of ["first", "second", "third"]) {
     const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", body, { flint: seed })), "flint").filePath;
-    const dst = join(inbox.dlq, src.split("/").pop()!);
+    const name = src.split("/").pop()!;
+    const dst = join(inbox.dlq, name);
     fs.renameSync(src, dst);
     fs.writeFileSync(`${dst}.reason`, "class: verify-unavailable\n"); // retryable, e.g. after a Flair outage
+    bodyOf.set(name, body);
   }
   // Whichever entry redriveRetryable lists SECOND becomes a relayed record whose
   // relay-acceptance stripe cannot be created (a file squats the lock root), so
-  // promote() throws from tryAcquireRelayMoveLock AFTER the first entry committed.
+  // promote() throws from tryAcquireRelayMoveLock with one entry committed before it and one after it.
   const order = fs.readdirSync(inbox.dlq, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => e.name);
-  expect(order).toHaveLength(2);
-  const second = join(inbox.dlq, order[1]!);
-  const record = JSON.parse(fs.readFileSync(second, "utf8"));
-  fs.writeFileSync(second, JSON.stringify({ ...record, relayDelivery: { branchId: "tps-anvil", id: record.id } }));
+  expect(order).toHaveLength(3);
+  const middle = join(inbox.dlq, order[1]!);
+  const record = JSON.parse(fs.readFileSync(middle, "utf8"));
+  fs.writeFileSync(middle, JSON.stringify({ ...record, relayDelivery: { branchId: "tps-anvil", id: record.id } }));
   fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
   const stderr = spyOn(console, "error").mockImplementation(() => {});
+  const bodiesInCur = () => fs.readdirSync(inbox.cur).filter((f) => f.endsWith(".json"))
+    .map((f) => JSON.parse(fs.readFileSync(join(inbox.cur, f), "utf8")).body as string).sort();
 
   const handedOver: string[] = [];
   try {
     for (const r of await redriveRetryable("kern", inbox.dlq)) handedOver.push(r.message.body);
-  } catch { /* the caller (deploy-bot, bridge redrive, mail check) logs and moves on */ }
-  expect(fs.existsSync(second)).toBe(true); // the failed entry waits in dlq/ for the next poll
+  } catch { /* keeps the assertions below on the records: deploy-bot and the bridge catch a re-drive throw and log it */ }
+  // Poll 1: the entries before and after the failing one are committed and handed over; the failing one waits in dlq/.
+  const expectedFirstPoll = [bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort();
+  expect([...handedOver].sort()).toEqual(expectedFirstPoll);
+  expect(bodiesInCur()).toEqual(expectedFirstPoll);
+  expect(fs.existsSync(middle)).toBe(true);
+  // The failure is reported with the file, not swallowed.
+  expect(stderr.mock.calls.some(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`)
+    && String(line).includes("ENOTDIR"))).toBe(true);
 
   // Fault clears; the next poll re-drives dlq/ as every caller does.
   fs.rmSync(join(root, ".relay-accept-locks"));
   for (const r of await redriveRetryable("kern", inbox.dlq)) handedOver.push(r.message.body);
 
-  const inCur = fs.readdirSync(inbox.cur).filter((f) => f.endsWith(".json"))
-    .map((f) => JSON.parse(fs.readFileSync(join(inbox.cur, f), "utf8")).body as string);
-  expect(inCur.sort()).toEqual(["first", "second"]);
+  expect(bodiesInCur()).toEqual(["first", "second", "third"]);
   // Every record committed to cur/ reached the caller exactly once across the two polls.
-  expect(handedOver.sort()).toEqual(inCur.sort());
-  // The failure is reported, not swallowed.
-  expect(stderr.mock.calls.some(([line]) => String(line).includes(order[1]!) && String(line).includes("ENOTDIR"))).toBe(true);
+  expect([...handedOver].sort()).toEqual(["first", "second", "third"]);
 });
