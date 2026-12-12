@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FlairClient } from "../src/utils/flair-client.js";
-import { getInbox, redriveRetryable, sendMessage } from "../src/utils/mail.js";
+import { checkMessages, getInbox, redriveRetryable, sendMessage } from "../src/utils/mail.js";
 import { buildSignedEnvelope, pubkeyFromSeed } from "./helpers/stub-flair.js";
 
 const seed = Buffer.alloc(32, 1);
@@ -24,6 +24,79 @@ afterEach(() => {
 afterEach(() => {
   if (oldMail === undefined) delete process.env.TPS_MAIL_DIR; else process.env.TPS_MAIL_DIR = oldMail;
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+test("checkMessages retains an expired throwing dlq entry while delivering siblings and collecting an unrelated expired record (cli#1146)", async () => {
+  const inbox = getInbox("kern");
+  fs.mkdirSync(inbox.dlq, { recursive: true });
+  const bodyOf = new Map<string, string>();
+  for (const body of ["first", "second", "third"]) {
+    const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", body, { flint: seed })), "flint").filePath;
+    const name = src.split("/").pop()!;
+    const dst = join(inbox.dlq, name);
+    fs.renameSync(src, dst);
+    fs.writeFileSync(`${dst}.reason`, "class: verify-unavailable\n"); // retryable, e.g. after a Flair outage
+    bodyOf.set(name, body);
+  }
+  // Whichever entry redriveRetryable lists SECOND becomes a relayed record whose
+  // relay-acceptance stripe cannot be created (a file squats the lock root), so
+  // promote() throws from tryAcquireRelayMoveLock with one entry committed before it and one after it.
+  const order = fs.readdirSync(inbox.dlq, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => e.name);
+  expect(order).toHaveLength(3);
+  const middle = join(inbox.dlq, order[1]!);
+  const record = JSON.parse(fs.readFileSync(middle, "utf8"));
+  const expired = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
+  fs.writeFileSync(middle, JSON.stringify({ ...record, timestamp: expired, receivedAt: expired, relayDelivery: { branchId: "branch-a", id: record.id } }));
+  const retainedSource = fs.readFileSync(middle, "utf8");
+  const retainedReason = fs.readFileSync(`${middle}.reason`, "utf8");
+  const unrelated = join(inbox.dlq, "unrelated-expired.json");
+  fs.writeFileSync(unrelated, JSON.stringify({ ...record, id: "unrelated-expired", timestamp: expired, receivedAt: expired }));
+  fs.writeFileSync(`${unrelated}.reason`, "class: invalid\n");
+  fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+  const bodiesInCur = () => fs.readdirSync(inbox.cur).filter((f) => f.endsWith(".json"))
+    .map((f) => JSON.parse(fs.readFileSync(join(inbox.cur, f), "utf8")).body as string).sort();
+
+  const handedOver: string[] = [];
+  try {
+    for (const r of await checkMessages("kern")) handedOver.push(r.body);
+  } catch { /* keep assertions on caller delivery when a check throws */ }
+  // Poll 1: the entries before and after the failing one are committed and handed over; the failing one waits in dlq/.
+  const expectedFirstPoll = [bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort();
+  expect([...handedOver].sort()).toEqual(expectedFirstPoll);
+  expect(bodiesInCur()).toEqual(expectedFirstPoll);
+  expect(fs.readFileSync(middle, "utf8")).toBe(retainedSource);
+  expect(fs.readFileSync(`${middle}.reason`, "utf8")).toBe(retainedReason);
+  expect(fs.existsSync(unrelated)).toBe(false);
+  // The failure is reported with the file, not swallowed.
+  expect(stderr.mock.calls.some(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`)
+    && String(line).includes("ENOTDIR"))).toBe(true);
+
+  // Fault clears; the next check re-drives the retained source.
+  fs.rmSync(join(root, ".relay-accept-locks"));
+  for (const r of await checkMessages("kern")) handedOver.push(r.body);
+
+  expect(bodiesInCur()).toEqual(expectedFirstPoll);
+  // The seeded retryable records reached the caller once across the checks.
+  expect([...handedOver].sort()).toEqual(["first", "second", "third"]);
+});
+
+test("redriveRetryable rejects an invalid agent id before touching dlq records", async () => {
+  const inbox = getInbox("kern");
+  const snapshots = new Map<string, string>();
+  for (const cls of ["verify-unavailable", "storage-unavailable", "invalid"]) {
+    const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", cls, { flint: seed })), "flint").filePath;
+    const dst = join(inbox.dlq, src.split("/").pop()!);
+    fs.renameSync(src, dst);
+    fs.writeFileSync(`${dst}.reason`, `class: ${cls}\n`);
+    snapshots.set(dst, fs.readFileSync(dst, "utf8"));
+    snapshots.set(`${dst}.reason`, fs.readFileSync(`${dst}.reason`, "utf8"));
+  }
+
+  await expect(redriveRetryable("a--b", inbox.dlq)).rejects.toThrow("Invalid agent id: a--b");
+  expect(fs.readdirSync(inbox.dlq).sort()).toEqual([...snapshots.keys()].map((path) => path.split("/").pop()!).sort());
+  for (const [path, contents] of snapshots) expect(fs.readFileSync(path, "utf8")).toBe(contents);
+  expect(fs.readdirSync(inbox.cur)).toEqual([]);
 });
 
 test("a promote() throw on one dlq entry leaves it in dlq/ while the entries before and after it reach cur/ and the caller (cli#1146)", async () => {
@@ -64,11 +137,11 @@ test("a promote() throw on one dlq entry leaves it in dlq/ while the entries bef
   expect(stderr.mock.calls.some(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`)
     && String(line).includes("ENOTDIR"))).toBe(true);
 
-  // Fault clears; the next poll re-drives dlq/ as every caller does.
+  // Fault clears; the next pass re-drives dlq/.
   fs.rmSync(join(root, ".relay-accept-locks"));
   for (const r of await redriveRetryable("kern", inbox.dlq)) handedOver.push(r.message.body);
 
   expect(bodiesInCur()).toEqual(["first", "second", "third"]);
-  // Every record committed to cur/ reached the caller exactly once across the two polls.
+  // The seeded retryable records reached the caller once across the passes.
   expect([...handedOver].sort()).toEqual(["first", "second", "third"]);
 });

@@ -1886,12 +1886,16 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
 }
 
 /**
- * Re-drive every dlq/ entry whose sidecar class is RETRYABLE through promote().
- * Returns the entries it promoted. An entry whose promote() throws is logged and
- * left in dlq/ for a later pass, so the entries already committed to cur/ are
- * still returned (cli#1146).
+ * Re-drive dlq/ entries whose sidecar class is RETRYABLE through promote().
+ * Returns every successful promote() result from the pass, including successes
+ * before and after a throwing entry. Throws from individual promotions are logged.
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
+  return redriveRetryableImpl(agent, dlqDir, verify, new Set());
+}
+
+async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig, failedDlqFiles: Set<string>): Promise<PromoteOk[]> {
+  assertValidAgentId(agent);
   const promoted: PromoteOk[] = [];
   for (const f of listMessageFiles(dlqDir)) {
     const side = readReasonSidecar(dlqDir, f);
@@ -1900,6 +1904,7 @@ export async function redriveRetryable(agent: string, dlqDir: string, verify: Ma
     try {
       result = await promote(agent, join(dlqDir, f), verify);
     } catch (err) {
+      failedDlqFiles.add(f);
       console.error(`[mail] re-drive of ${f} failed; left in dlq/ for a later pass: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
@@ -2172,7 +2177,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   // 2. Self-heal: re-drive quarantined RETRYABLE entries (a Flair outage or a
   //    transient storage fault). Terminal rejects (invalid/wrong-recipient/
   //    replay) are NOT retried.
-  for (const result of await redriveRetryable(agent, inbox.dlq, verify)) messages.push(result.message);
+  const failedDlqFiles = new Set<string>();
+  for (const result of await redriveRetryableImpl(agent, inbox.dlq, verify, failedDlqFiles)) messages.push(result.message);
 
   try {
     archiveOldCur(agent);
@@ -2240,8 +2246,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // Best-effort GC: purge acked/expired messages older than 24h on every check
-  try { gcMessages(agent); } catch { /* never block delivery */ }
+  // Keep this pass's throwing sources and sidecars available for a later retry.
+  try { gcMessagesImpl(agent, "24h", undefined, "48h", failedDlqFiles); } catch { /* preserve delivery on GC errors */ }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
 }
@@ -2350,6 +2356,10 @@ export function nackMessage(agent: string, id: string, reason: string, type: "tr
 }
 
 export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h"): number {
+  return gcMessagesImpl(agent, maxAge, prNumber, hardTtl);
+}
+
+function gcMessagesImpl(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h", excludedDlqFiles: ReadonlySet<string> = new Set()): number {
   const agents = agent ? [agent] : (existsSync(getMailDir()) ? readdirSync(getMailDir()).filter((d) => existsSync(join(getMailDir(), d, "cur"))) : []);
   let removed = 0;
   const doneCutoff = Date.now() - parseDurationMs(maxAge, 24 * 60 * 60 * 1000);
@@ -2361,6 +2371,7 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
     try {
       for (const dir of [inbox.fresh, inbox.cur, inbox.dlq]) {
         for (const file of listMessageFiles(dir, dir === inbox.fresh)) {
+          if (dir === inbox.dlq && excludedDlqFiles.has(file)) continue;
           if (mailboxReplayStore(inbox.root).hasPendingFile(file)) continue;
           const full = join(dir, file);
           const msg = readMessageFile(full);
