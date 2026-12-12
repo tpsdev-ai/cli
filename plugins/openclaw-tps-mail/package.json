@@ -72,7 +72,6 @@
     "@babel/runtime": "7.29.7",
     "cross-spawn": "7.1.1",
     "css-what": "8.1.0",
-    "tar": "8.1.2",
     "@modelcontextprotocol/sdk": "1.32.0",
     "undici": "8.12.2",
     "ws": "8.23.0",
