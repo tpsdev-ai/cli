@@ -45,7 +45,7 @@ test("a promote() throw on one dlq entry leaves it in dlq/ while the entries bef
   expect(order).toHaveLength(3);
   const middle = join(inbox.dlq, order[1]!);
   const record = JSON.parse(fs.readFileSync(middle, "utf8"));
-  fs.writeFileSync(middle, JSON.stringify({ ...record, relayDelivery: { branchId: "tps-anvil", id: record.id } }));
+  fs.writeFileSync(middle, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
   fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
   const stderr = spyOn(console, "error").mockImplementation(() => {});
   const bodiesInCur = () => fs.readdirSync(inbox.cur).filter((f) => f.endsWith(".json"))
