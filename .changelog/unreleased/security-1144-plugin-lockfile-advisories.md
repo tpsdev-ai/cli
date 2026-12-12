@@ -1,0 +1,1 @@
+- **The github-review, tps-mail and heartbeat-fixture lockfiles resolve css-what 8.1.0.** tar stays at the 7.5.22 that openclaw 2026.8.1 pins, under the existing dated exceptions, until the openclaw upgrade.
