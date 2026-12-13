@@ -26,7 +26,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("checkMessages retains an expired throwing dlq entry while delivering siblings and collecting an unrelated expired record (cli#1146)", async () => {
+test("checkMessages retains an expired throwing dlq entry while delivering siblings and deferring automatic GC (cli#1146)", async () => {
   const inbox = getInbox("kern");
   fs.mkdirSync(inbox.dlq, { recursive: true });
   const bodyOf = new Map<string, string>();
@@ -66,57 +66,60 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
   expect(bodiesInCur()).toEqual(expectedFirstPoll);
   expect(fs.readFileSync(middle, "utf8")).toBe(retainedSource);
   expect(fs.readFileSync(`${middle}.reason`, "utf8")).toBe(retainedReason);
-  expect(fs.existsSync(unrelated)).toBe(false);
+  expect(fs.readFileSync(unrelated, "utf8")).toContain("unrelated-expired");
+  expect(fs.readFileSync(`${unrelated}.reason`, "utf8")).toBe("class: invalid\n");
   // The failure is reported with the file, not swallowed.
-  expect(stderr.mock.calls.some(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`)
-    && String(line).includes("ENOTDIR"))).toBe(true);
+  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`));
+  expect(diagnostic).toHaveLength(1);
+  expect(String(diagnostic[0]![0])).toContain("ENOTDIR");
 
   // Fault clears; the next check re-drives the retained source.
   fs.rmSync(join(root, ".relay-accept-locks"));
   for (const r of await checkMessages("kern")) handedOver.push(r.body);
 
+  expect(fs.existsSync(unrelated)).toBe(false);
   expect(bodiesInCur()).toEqual(expectedFirstPoll);
+  expect(fs.existsSync(middle)).toBe(false);
+  expect(fs.existsSync(`${middle}.reason`)).toBe(false);
   // The seeded retryable records reached the caller once across the checks.
   expect([...handedOver].sort()).toEqual(["first", "second", "third"]);
 });
 
-test("automatic GC removes an expired retryable replacement of a throwing source before the next check", async () => {
+test("checkMessages reports both throwing retryable records and delivers them after recovery", async () => {
   const inbox = getInbox("kern");
-  const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", "failed source", { flint: seed })), "flint").filePath;
-  const name = src.split("/").pop()!;
-  const failed = join(inbox.dlq, name);
-  fs.renameSync(src, failed);
-  const record = JSON.parse(fs.readFileSync(failed, "utf8"));
-  fs.writeFileSync(failed, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
-  fs.writeFileSync(`${failed}.reason`, "class: verify-unavailable\n");
-  const sourceIdentity = fs.statSync(failed, { bigint: true });
-
-  const replacement = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", "expired replacement", { flint: seed })), "flint").filePath;
-  const staged = join(root, "staged-replacement.json");
-  fs.renameSync(replacement, staged);
-  const expired = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
-  const replacementRecord = JSON.parse(fs.readFileSync(staged, "utf8"));
-  fs.writeFileSync(staged, JSON.stringify({ ...replacementRecord, timestamp: expired, receivedAt: expired }));
-  const replacementIdentity = fs.statSync(staged, { bigint: true });
-  expect(sourceIdentity.dev === replacementIdentity.dev && sourceIdentity.ino === replacementIdentity.ino).toBe(false);
-
+  const sources: string[] = [];
+  for (const body of ["failure-a", "failure-b", "success"]) {
+    const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", body, { flint: seed })), "flint").filePath;
+    const dst = join(inbox.dlq, src.split("/").pop()!);
+    fs.renameSync(src, dst);
+    const record = JSON.parse(fs.readFileSync(dst, "utf8"));
+    if (body !== "success") {
+      fs.writeFileSync(dst, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+      sources.push(dst);
+    }
+    fs.writeFileSync(`${dst}.reason`, "class: verify-unavailable\n");
+  }
+  const snapshots = sources.map((path) => fs.readFileSync(path, "utf8"));
   fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
-  let replaced = false;
-  spyOn(console, "error").mockImplementation((line) => {
-    if (!String(line).includes(`[mail] re-drive of ${name} failed; left in dlq/ for a later pass:`)) return;
-    fs.renameSync(staged, failed);
-    fs.writeFileSync(`${failed}.reason`, "class: verify-unavailable\n");
-    const actual = fs.statSync(failed, { bigint: true });
-    replaced = actual.dev === replacementIdentity.dev && actual.ino === replacementIdentity.ino;
-  });
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
 
-  expect(await checkMessages("kern")).toEqual([]);
-  expect(replaced).toBe(true);
-  expect(fs.existsSync(staged)).toBe(false);
-  expect(fs.existsSync(failed)).toBe(false);
+  expect((await checkMessages("kern")).map((r) => r.body)).toEqual(["success"]);
+  expect(stderr.mock.calls).toHaveLength(2);
+  for (const [index, path] of sources.entries()) {
+    expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+    expect(fs.readFileSync(`${path}.reason`, "utf8")).toBe("class: verify-unavailable\n");
+    const named = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${path.split("/").pop()!} failed; left in dlq/ for a later pass:`));
+    expect(named).toHaveLength(1);
+    expect(String(named[0]![0])).toContain("ENOTDIR");
+  }
+
   fs.rmSync(join(root, ".relay-accept-locks"));
+  expect((await checkMessages("kern")).map((r) => r.body).sort()).toEqual(["failure-a", "failure-b"]);
   expect(await checkMessages("kern")).toEqual([]);
-  expect(fs.readdirSync(inbox.cur)).toEqual([]);
+  for (const path of sources) {
+    expect(fs.existsSync(path)).toBe(false);
+    expect(fs.existsSync(`${path}.reason`)).toBe(false);
+  }
 });
 
 test("redriveRetryable rejects an invalid agent id before touching dlq records", async () => {
@@ -180,8 +183,9 @@ test("a promote() throw on one dlq entry leaves it in dlq/ while the entries bef
   expect(bodiesInCur()).toEqual(expectedFirstPoll);
   expect(fs.existsSync(middle)).toBe(true);
   // The failure is reported with the file, not swallowed.
-  expect(stderr.mock.calls.some(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`)
-    && String(line).includes("ENOTDIR"))).toBe(true);
+  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`));
+  expect(diagnostic).toHaveLength(1);
+  expect(String(diagnostic[0]![0])).toContain("ENOTDIR");
 
   // Fault clears; the next pass re-drives dlq/.
   fs.rmSync(join(root, ".relay-accept-locks"));
