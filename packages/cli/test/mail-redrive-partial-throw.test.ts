@@ -26,7 +26,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-test("checkMessages retains an expired throwing dlq entry while delivering siblings and deferring automatic GC (cli#1146)", async () => {
+test("checkMessages delivers siblings around an expired relay-lock failure and defers automatic GC (cli#1146)", async () => {
   const inbox = getInbox("kern");
   fs.mkdirSync(inbox.dlq, { recursive: true });
   const bodyOf = new Map<string, string>();
@@ -60,7 +60,7 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
   try {
     for (const r of await checkMessages("kern")) handedOver.push(r.body);
   } catch { /* keep assertions on caller delivery when a check throws */ }
-  // Poll 1: the entries before and after the failing one are committed and handed over; the failing one waits in dlq/.
+  // Poll 1: the entries before and after the failing one are committed and handed over.
   const expectedFirstPoll = [bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort();
   expect([...handedOver].sort()).toEqual(expectedFirstPoll);
   expect(bodiesInCur()).toEqual(expectedFirstPoll);
@@ -69,7 +69,7 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
   expect(fs.readFileSync(unrelated, "utf8")).toContain("unrelated-expired");
   expect(fs.readFileSync(`${unrelated}.reason`, "utf8")).toBe("class: invalid\n");
   // The failure is reported with the file, not swallowed.
-  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`));
+  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed:`));
   expect(diagnostic).toHaveLength(1);
   expect(String(diagnostic[0]![0])).toContain("ENOTDIR");
 
@@ -88,13 +88,14 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
 test("checkMessages reports both throwing retryable records and delivers them after recovery", async () => {
   const inbox = getInbox("kern");
   const sources: string[] = [];
+  const expired = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
   for (const body of ["failure-a", "failure-b", "success"]) {
     const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", body, { flint: seed })), "flint").filePath;
     const dst = join(inbox.dlq, src.split("/").pop()!);
     fs.renameSync(src, dst);
     const record = JSON.parse(fs.readFileSync(dst, "utf8"));
     if (body !== "success") {
-      fs.writeFileSync(dst, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+      fs.writeFileSync(dst, JSON.stringify({ ...record, timestamp: expired, receivedAt: expired, relayDelivery: { branchId: "branch-a", id: record.id } }));
       sources.push(dst);
     }
     fs.writeFileSync(`${dst}.reason`, "class: verify-unavailable\n");
@@ -108,13 +109,26 @@ test("checkMessages reports both throwing retryable records and delivers them af
   for (const [index, path] of sources.entries()) {
     expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
     expect(fs.readFileSync(`${path}.reason`, "utf8")).toBe("class: verify-unavailable\n");
-    const named = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${path.split("/").pop()!} failed; left in dlq/ for a later pass:`));
+    const named = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${path.split("/").pop()!} failed:`));
     expect(named).toHaveLength(1);
     expect(String(named[0]![0])).toContain("ENOTDIR");
   }
 
+  const sibling = join(inbox.cur, fs.readdirSync(inbox.cur).find((f) => f.endsWith(".json"))!);
+  const siblingRecord = JSON.parse(fs.readFileSync(sibling, "utf8"));
+  fs.writeFileSync(sibling, JSON.stringify({ ...siblingRecord, timestamp: expired, receivedAt: expired, read: true, ackedAt: expired }));
+  const siblingSnapshot = fs.readFileSync(sibling, "utf8");
+
+  expect(await checkMessages("kern")).toEqual([]);
+  for (const [index, path] of sources.entries()) {
+    expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+    expect(fs.readFileSync(`${path}.reason`, "utf8")).toBe("class: verify-unavailable\n");
+  }
+  expect(fs.readFileSync(sibling, "utf8")).toBe(siblingSnapshot);
+
   fs.rmSync(join(root, ".relay-accept-locks"));
   expect((await checkMessages("kern")).map((r) => r.body).sort()).toEqual(["failure-a", "failure-b"]);
+  expect(fs.existsSync(sibling)).toBe(false);
   expect(await checkMessages("kern")).toEqual([]);
   for (const path of sources) {
     expect(fs.existsSync(path)).toBe(false);
@@ -148,7 +162,7 @@ test("redriveRetryable rejects an invalid agent id before touching dlq records",
   expect(fs.readdirSync(inbox.cur)).toEqual([]);
 });
 
-test("a promote() throw on one dlq entry leaves it in dlq/ while the entries before and after it reach cur/ and the caller (cli#1146)", async () => {
+test("redriveRetryable delivers siblings around a relay-lock failure (cli#1146)", async () => {
   const inbox = getInbox("kern");
   fs.mkdirSync(inbox.dlq, { recursive: true });
   const bodyOf = new Map<string, string>();
@@ -177,13 +191,13 @@ test("a promote() throw on one dlq entry leaves it in dlq/ while the entries bef
   try {
     for (const r of await redriveRetryable("kern", inbox.dlq)) handedOver.push(r.message.body);
   } catch { /* keeps the assertions below on the records: deploy-bot and the bridge catch a re-drive throw and log it */ }
-  // Poll 1: the entries before and after the failing one are committed and handed over; the failing one waits in dlq/.
+  // Poll 1: the entries before and after the failing one are committed and handed over.
   const expectedFirstPoll = [bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort();
   expect([...handedOver].sort()).toEqual(expectedFirstPoll);
   expect(bodiesInCur()).toEqual(expectedFirstPoll);
   expect(fs.existsSync(middle)).toBe(true);
   // The failure is reported with the file, not swallowed.
-  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed; left in dlq/ for a later pass:`));
+  const diagnostic = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${order[1]!} failed:`));
   expect(diagnostic).toHaveLength(1);
   expect(String(diagnostic[0]![0])).toContain("ENOTDIR");
 

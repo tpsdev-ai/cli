@@ -1907,7 +1907,7 @@ async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailV
       result = await promote(agent, join(dlqDir, f), verify);
     } catch (err) {
       threw = true;
-      console.error(`[mail] re-drive of ${f} failed; left in dlq/ for a later pass: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(`[mail] re-drive of ${f} failed: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
     if (result.ok) promoted.push(result);
@@ -2249,7 +2249,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   }
 
   // When any re-drive entry throws in a check, that check runs no automatic GC,
-  // so a later check can retry before GC, as on a propagated throw.
+  // matching GC deferral on a propagated throw.
   if (!redrive.threw) {
     try { gcMessages(agent); } catch { /* never block delivery */ }
   }
