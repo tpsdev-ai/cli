@@ -1302,11 +1302,7 @@ function lstatTaken(path: string): boolean {
   }
 }
 
-/**
- * A dlq/ filename that is free of both an existing record and its `.reason`
- * sidecar. When `filename` is free it is returned unchanged; when it is taken,
- * a fresh name is chosen.
- */
+/** Choose a name observed free of a record and its `.reason` sidecar. */
 function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: string): string {
   const taken = (name: string) => lstatTaken(join(dlqDir, name)) || lstatTaken(join(dlqDir, `${name}.reason`));
   if (!taken(filename)) return filename;
@@ -1317,16 +1313,8 @@ function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: strin
   return name;
 }
 
-/**
- * Publish a record into dlq/ under a free name and remove the source. When a
- * class is given, its `.reason` sidecar is created under the same name. Both
- * the record (link(2)) and the sidecar (O_EXCL) are created exclusively, so a
- * concurrent move cannot overwrite an existing entry; a name taken after the
- * occupancy check moves to the next candidate. The source stays in place until
- * publication succeeds. This backs the CLI's moves into dlq/: lease recovery,
- * `nackMessage`, a rejected new/ record and a placement-mismatch rejection.
- */
-function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectClass, reason?: string): string {
+/** Publish a record and optional reason under a name selected for a single writer. */
+function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectClass, reason?: string, syncReason = false): string {
   const sourceDir = basename(dirname(sourcePath));
   const filename = basename(sourcePath);
   let name = collisionFreeDlqName(dlqDir, sourceDir, filename);
@@ -1340,11 +1328,7 @@ function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectCla
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
     if (linked) {
-      if (cls === undefined) {
-        unlinkSync(sourcePath);
-        return name;
-      }
-      try {
+      if (cls !== undefined) try {
         writeFileSync(join(dlqDir, `${name}.reason`), reasonSidecarText(cls, reason ?? ""), { encoding: "utf-8", flag: "wx" });
       } catch (err) {
         unlinkSync(target);
@@ -1354,7 +1338,22 @@ function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectCla
         }
         throw err;
       }
-      unlinkSync(sourcePath);
+      try {
+        // Placement recovery needs the reason synced while its source still exists.
+        if (syncReason && cls !== undefined) syncMailFile(join(dlqDir, `${name}.reason`));
+        unlinkSync(sourcePath);
+      } catch (error) {
+        // Remove this call's publication while its record still matches the source.
+        try {
+          const source = lstatSync(sourcePath, { bigint: true });
+          const published = lstatSync(target, { bigint: true });
+          if (source.dev === published.dev && source.ino === published.ino) {
+            unlinkSync(target);
+            if (cls !== undefined) unlinkSync(join(dlqDir, `${name}.reason`));
+          }
+        } catch {}
+        throw error;
+      }
       return name;
     }
     name = collisionFreeDlqName(dlqDir, sourceDir, filename);
@@ -1362,7 +1361,7 @@ function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectCla
   throw new Error(`could not publish ${filename} into dlq/ after 64 attempts`);
 }
 
-/** Move a record into dlq/ under a free name and return that name. */
+/** Return the selected dlq/ name, or the basename if the source is absent. */
 function moveToDlq(sourcePath: string, dlqDir: string): string {
   if (!lstatTaken(sourcePath)) return basename(sourcePath);
   return publishToDlq(sourcePath, dlqDir);
@@ -1422,12 +1421,7 @@ export function deadLetterUndelivered(
   return join(inbox.dlq, filename);
 }
 
-/**
- * Dead-letter a record to dlq/ with a `.reason` sidecar. Works from new/, tmp/
- * or dlq/. A record already in dlq/ keeps a retryable sidecar and replaces it
- * only with a terminal class. Derives the sibling directories from the record's
- * own path.
- */
+/** Reject a record into dlq/. */
 function rejectToDlq(
   dirs: { fresh: string; tmp: string; cur: string; dlq: string },
   filename: string,
@@ -1446,8 +1440,8 @@ function rejectToDlq(
     }
     mkdirSync(dirs.dlq, { recursive: true });
     if (dirname(sourcePath) === dirs.dlq) {
-      // Already quarantined: a retryable sidecar stays as it is (the entry is
-      // re-driven either way); a terminal class still replaces it.
+      // Keep an existing retryable reason for re-drive on another retryable rejection.
+      // A terminal rejection writes its own reason.
       const sidecar = join(dirs.dlq, `${filename}.reason`);
       if (!existsSync(sidecar) || !RETRYABLE_REJECT_CLASSES.has(cls)) writeReasonSidecar(dirs.dlq, filename, cls, reason);
       return;
@@ -1821,9 +1815,9 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
         const target = join(dirs.dlq, filename);
         const dlqName = filePath === target
           ? filename
-          : publishToDlq(filePath, dirs.dlq, "unverified", "placement-copy-mismatch");
+          : publishToDlq(filePath, dirs.dlq, "unverified", "placement-copy-mismatch", true);
         if (filePath === target) writeReasonSidecar(dirs.dlq, filename, "unverified", "placement-copy-mismatch");
-        syncMailFile(join(dirs.dlq, `${dlqName}.reason`));
+        if (filePath === target) syncMailFile(join(dirs.dlq, `${dlqName}.reason`));
         rmSync(curPath, { force: true });
         if (!isConfirmedAbsent(curPath)) throw new Error("placement copy removal unavailable");
         replay.finishPlacement(envelope.messageId, filename);
@@ -1940,7 +1934,8 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
         try { replay.finishPlacement(envelope.messageId, filename); } catch {}
       }
       const reason = `storage failure during promote: ${err?.message ?? String(err)}`;
-      rejectToDlq(dirs, filename, filePath, "storage-unavailable", reason, true);
+      // A retained cur copy's intent names this source; keep that basename for recovery.
+      if (!movedToCur || isConfirmedAbsent(curPath)) rejectToDlq(dirs, filename, filePath, "storage-unavailable", reason, true);
       return { ok: false, class: "storage-unavailable", reason };
     }
 

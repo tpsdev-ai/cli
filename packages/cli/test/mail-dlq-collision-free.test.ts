@@ -1,13 +1,6 @@
 /**
- * Lease recovery, a permanent nack and a rejected new/ record must not land on
- * a same-named RETRYABLE dlq/ source or its sidecar.
- *
- * Sequence on the real path (stub Flair, temp mail root, no internal mocking):
- *   1. A signed message arrives while Flair is down -> dlq/F, class verify-unavailable.
- *   2. A record with the SAME filename sits in cur/ or new/ (never verified).
- *   3. The unverified record is quarantined; the retryable original survives.
- * Expected: the original message and sidecar stay byte-identical and are
- * delivered on a later check.
+ * The initial collision fixtures check while Flair is unavailable, then re-drive
+ * the original message after preserving its record and reason bytes.
  */
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -66,7 +59,10 @@ describe("dlq quarantine vs same-named retryable source", () => {
     process.env.FLAIR_URL = "http://127.0.0.1:1";
     expect((await checkMessages("kern")).length).toBe(0);
     expect(json(inbox.dlq)).toEqual([file!]);
-    expect(readFileSync(join(inbox.dlq, `${file}.reason`), "utf-8")).toContain("class: verify-unavailable");
+    const reason = readFileSync(join(inbox.dlq, `${file}.reason`), "utf-8");
+    expect(reason).toContain("class: verify-unavailable");
+    expect(reason).toContain("Reason: verification unavailable:");
+    expect(existsSync(join(inbox.fresh, file!))).toBe(false);
     return {
       inbox,
       file: file!,
@@ -96,6 +92,10 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const quarantined = json(inbox.dlq).filter((f) => f !== file);
     expect(quarantined.length).toBe(1);
     expect(readFileSync(join(inbox.dlq, quarantined[0]!), "utf-8")).toContain("stray same-named record");
+    const reason = readFileSync(join(inbox.dlq, `${quarantined[0]}.reason`), "utf-8");
+    expect(reason).toContain("class: unverified");
+    expect(reason).toContain("Reason: record has no envelopeId (did not come through promotion)");
+    expect(existsSync(join(inbox.cur, file))).toBe(false);
 
     const later = await checkMessages("kern");
     expect(later.map((m) => m.body)).toContain("original during outage");
@@ -113,6 +113,7 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const quarantined = json(inbox.dlq).filter((f) => f !== file);
     expect(quarantined.length).toBe(1);
     expect(readFileSync(join(inbox.dlq, quarantined[0]!), "utf-8")).toContain("stray same-named record");
+    expect(existsSync(join(inbox.cur, file))).toBe(false);
 
     process.env.FLAIR_URL = stub.url;
     const later = await checkMessages("kern");
@@ -125,11 +126,16 @@ describe("dlq quarantine vs same-named retryable source", () => {
     writeFileSync(join(inbox.fresh, file), JSON.stringify({ ...strayCur, body: "not a signed envelope" }, null, 2));
     const rejected = await promote("kern", join(inbox.fresh, file));
     expect(rejected.ok).toBe(false);
+    if (rejected.ok) throw new Error("expected rejection");
 
     assertOriginalIntact(inbox, file, original, sidecar);
     const quarantined = json(inbox.dlq).filter((f) => f !== file);
     expect(quarantined.length).toBe(1);
     expect(readFileSync(join(inbox.dlq, quarantined[0]!), "utf-8")).toContain("not a signed envelope");
+    const reason = readFileSync(join(inbox.dlq, `${quarantined[0]}.reason`), "utf-8");
+    expect(reason).toContain(`class: ${rejected.class}`);
+    expect(reason).toContain(`Reason: ${rejected.reason}`);
+    expect(existsSync(join(inbox.fresh, file))).toBe(false);
 
     process.env.FLAIR_URL = stub.url;
     const later = await checkMessages("kern");
@@ -144,7 +150,7 @@ describe("dlq quarantine vs same-named retryable source", () => {
     return { inbox, path };
   }
 
-  /** Record every dlq target the move attempts, so an occupied name is never tried. */
+  /** Record attempted dlq targets to check selection against existing entries. */
   function linkTargets(): string[] {
     const targets: string[] = [];
     const realLink = fs.linkSync;
@@ -171,7 +177,9 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const moved = json(inbox.dlq).filter((f) => f !== "record.json");
     expect(moved).toHaveLength(1);
     expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("record-only stray");
-    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+    const reason = readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8");
+    expect(reason).toContain("class: invalid");
+    expect(reason).toContain("Reason: body is not JSON (signed envelope required)");
   });
 
   test("sidecar-only occupancy in dlq/ moves the incoming record to a new name", async () => {
@@ -190,7 +198,9 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const moved = json(inbox.dlq).filter((f) => f !== "record.json");
     expect(moved).toHaveLength(1);
     expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("sidecar-only stray");
-    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+    const reason = readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8");
+    expect(reason).toContain("class: invalid");
+    expect(reason).toContain("Reason: body is not JSON (signed envelope required)");
   });
 
   test("a dangling symlink at the plain dlq name is treated as occupied", async () => {
@@ -209,7 +219,9 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const moved = json(inbox.dlq).filter((f) => f !== "record.json");
     expect(moved).toHaveLength(1);
     expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("dangling stray");
-    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+    const reason = readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8");
+    expect(reason).toContain("class: invalid");
+    expect(reason).toContain("Reason: body is not JSON (signed envelope required)");
   });
 
   test("a terminal re-rejection replaces a retryable sidecar under the same name", async () => {
@@ -224,7 +236,9 @@ describe("dlq quarantine vs same-named retryable source", () => {
     await checkMessages("kern");
 
     expect(readFileSync(join(inbox.dlq, name), "utf-8")).toBe(record);
-    expect(readFileSync(join(inbox.dlq, `${name}.reason`), "utf-8")).toContain("class: invalid");
+    const reason = readFileSync(join(inbox.dlq, `${name}.reason`), "utf-8");
+    expect(reason).toContain("class: invalid");
+    expect(reason).toContain("Reason: body is not JSON (signed envelope required)");
   });
 
   test("a second signed retryable record quarantined under a new name re-drives later", async () => {
@@ -237,7 +251,9 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const entries = json(inbox.dlq);
     expect(entries).toHaveLength(2);
     const renamed = entries.find((n) => n !== file)!;
-    expect(readFileSync(join(inbox.dlq, `${renamed}.reason`), "utf-8")).toContain("class: verify-unavailable");
+    const reason = readFileSync(join(inbox.dlq, `${renamed}.reason`), "utf-8");
+    expect(reason).toContain("class: verify-unavailable");
+    expect(reason).toContain("Reason: verification unavailable:");
     expect(readdirSync(inbox.fresh)).not.toContain(file);
 
     process.env.FLAIR_URL = stub.url;
@@ -245,7 +261,7 @@ describe("dlq quarantine vs same-named retryable source", () => {
     expect(later.map((m) => m.body)).toEqual(expect.arrayContaining(["original during outage", "second during outage"]));
   });
 
-  test("a concurrent nackMessage that takes the chosen name leaves both records", async () => {
+  test("a taken record name selects a different dlq target", async () => {
     const { inbox, path } = strayNew("not a signed envelope");
     mkdirSync(inbox.cur, { recursive: true });
     writeFileSync(join(inbox.cur, "record.json"), JSON.stringify({ id: "record-b", from: "flint", to: "kern", body: "competing nack", timestamp: new Date().toISOString(), read: false }, null, 2));
@@ -274,6 +290,8 @@ describe("dlq quarantine vs same-named retryable source", () => {
     const moved = json(inbox.dlq).filter((f) => f !== "record.json");
     expect(moved).toHaveLength(1);
     expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("not a signed envelope");
-    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+    const reason = readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8");
+    expect(reason).toContain("class: invalid");
+    expect(reason).toContain("Reason: body is not JSON (signed envelope required)");
   });
 });
