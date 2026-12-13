@@ -1,0 +1,1 @@
+- **A dead-letter re-drive returns every successful `promote()` result from the pass, including successes before and after a throwing entry.** `redriveRetryable` logs per-entry promotion throws and continues. When any re-drive entry throws in a check, that check runs no automatic GC. Invalid agent IDs reject before the re-drive loop.

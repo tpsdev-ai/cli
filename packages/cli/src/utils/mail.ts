@@ -1886,18 +1886,33 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
 }
 
 /**
- * Re-drive every dlq/ entry whose sidecar class is RETRYABLE through promote().
- * Returns the entries it promoted.
+ * Re-drive dlq/ entries whose sidecar class is RETRYABLE through promote().
+ * Returns every successful promote() result from the pass, including successes
+ * before and after a throwing entry. Throws from individual promotions are logged.
+ * When any re-drive entry throws in a check, that check runs no automatic GC.
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
+  return (await redriveRetryableImpl(agent, dlqDir, verify)).promoted;
+}
+
+async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig): Promise<{ promoted: PromoteOk[]; threw: boolean }> {
+  assertValidAgentId(agent);
   const promoted: PromoteOk[] = [];
+  let threw = false;
   for (const f of listMessageFiles(dlqDir)) {
     const side = readReasonSidecar(dlqDir, f);
     if (!side || !RETRYABLE_REJECT_CLASSES.has(side.cls)) continue;
-    const result = await promote(agent, join(dlqDir, f), verify);
+    let result: PromoteResult;
+    try {
+      result = await promote(agent, join(dlqDir, f), verify);
+    } catch (err) {
+      threw = true;
+      console.error(`[mail] re-drive of ${f} failed: ${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
     if (result.ok) promoted.push(result);
   }
-  return promoted;
+  return { promoted, threw };
 }
 
 /**
@@ -2164,7 +2179,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   // 2. Self-heal: re-drive quarantined RETRYABLE entries (a Flair outage or a
   //    transient storage fault). Terminal rejects (invalid/wrong-recipient/
   //    replay) are NOT retried.
-  for (const result of await redriveRetryable(agent, inbox.dlq, verify)) messages.push(result.message);
+  const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify);
+  for (const result of redrive.promoted) messages.push(result.message);
 
   try {
     archiveOldCur(agent);
@@ -2232,8 +2248,11 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // Best-effort GC: purge acked/expired messages older than 24h on every check
-  try { gcMessages(agent); } catch { /* never block delivery */ }
+  // When any re-drive entry throws in a check, that check runs no automatic GC,
+  // matching GC deferral on a propagated throw.
+  if (!redrive.threw) {
+    try { gcMessages(agent); } catch { /* never block delivery */ }
+  }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
 }
