@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { hasCommittedMessageId, mailboxReplayStore } from "@tpsdev-ai/agent";
 import { checkMessages, getInbox, nackMessage, promote, recoverPromoted, sendMessage } from "../src/utils/mail.js";
 import { buildSignedEnvelope, startStubFlair, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
@@ -269,4 +269,16 @@ test("T4: a failed placement rollback repeated through an outage keeps the basen
   expect(first).toBe(1);
   expect(second).toBe(0);
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe("occupied");
+});
+
+test("a retryable re-rejection of a dlq/ record named through an equivalent path keeps its name and its single record", async () => {
+  const { box, file, record } = await quarantine("equivalent spelling", "msg-equiv-1");
+  const equivalent = `${dirname(box.dlq)}/./dlq/${file}`;
+  process.env.FLAIR_URL = "http://127.0.0.1:1";
+  const result = await promote(TO, equivalent);
+  process.env.FLAIR_URL = stub.url;
+  expect(result.ok).toBe(false);
+  expect(records(box.dlq)).toEqual([file]);
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(record);
+  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toContain("class: verify-unavailable");
 });
