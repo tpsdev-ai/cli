@@ -101,6 +101,40 @@ for (const check of ["signature", "binding", "source equality", "record identity
   });
 }
 
+test("pending recovery leaves an occupied dlq/ pair intact and re-drives it", async () => {
+  const { source, cur, inbox, envelope } = pending();
+  const originalEnvelope = buildSignedEnvelope("kern", agent, "original retryable", { kern: seed }, { messageId: "original-retryable" });
+  const originalRecord = JSON.stringify({ id: "original-record", from: "kern", to: agent, body: JSON.stringify(originalEnvelope), timestamp: originalEnvelope.timestamp, read: false });
+  const dlq = join(inbox.dlq, "record.json");
+  fs.mkdirSync(inbox.dlq, { recursive: true });
+  fs.writeFileSync(dlq, originalRecord);
+  const sidecar = "class: verify-unavailable\nPromote rejected at 2026-01-01T00:00:00.000Z\nReason: verification unavailable: outage\n";
+  fs.writeFileSync(`${dlq}.reason`, sidecar);
+
+  fs.writeFileSync(cur, "{");
+  mailboxReplayStore(inbox.root).beginPlacement(envelope.messageId, "record.json", cur);
+  const result = await mail.promote(agent, source);
+  expect(result.ok).toBe(false);
+  if (result.ok) throw new Error("expected refusal");
+  expect(result.class).toBe("unverified");
+  expect(result.reason).toContain("placement-copy-mismatch");
+
+  expect(fs.readFileSync(dlq, "utf8")).toBe(originalRecord);
+  expect(fs.readFileSync(`${dlq}.reason`, "utf8")).toBe(sidecar);
+  expect(fs.readdirSync(inbox.fresh)).not.toContain("record.json");
+  expect(fs.readdirSync(inbox.cur)).not.toContain("record.json");
+  expect(intents(inbox)).toEqual([]);
+
+  const quarantined = fs.readdirSync(inbox.dlq).filter((name) => name.endsWith(".json") && name !== "record.json");
+  expect(quarantined).toHaveLength(1);
+  const renamedReason = fs.readFileSync(join(inbox.dlq, `${quarantined[0]}.reason`), "utf8");
+  expect(renamedReason).toContain("placement-copy-mismatch");
+  expect(renamedReason).toContain("class: unverified");
+
+  const later = await mail.checkMessages(agent);
+  expect(later.map((msg) => msg.body)).toContain("original retryable");
+});
+
 test("an unconsumed filename collision remains retryable after repeated checks", async () => {
   const { source, cur, inbox } = plant("delivered-id");
   expect((await mail.checkMessages(agent)).map((msg) => msg.body)).toEqual(["hello"]);

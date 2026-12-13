@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { MailDeliverBodySchema } from "./wire-mail.js";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import {
@@ -1283,24 +1283,34 @@ const REASON_CLASS_RE = /^class:\s*(\S+)/m;
  * Write the dlq sidecar. First line is `class: <class>` so a retry pass can
  * find retryable (`verify-unavailable`) entries without re-verifying.
  */
+function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
+  return `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`;
+}
+
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  writeFileSync(
-    join(dlqDir, `${filename}.reason`),
-    `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`,
-    "utf-8",
-  );
+  writeFileSync(join(dlqDir, `${filename}.reason`), reasonSidecarText(cls, reason), "utf-8");
+}
+
+/** True when anything, including a dangling symlink, occupies `path`. */
+function lstatTaken(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
 }
 
 /**
  * A dlq/ filename that is free of both an existing record and its `.reason`
  * sidecar. When `filename` is free it is returned unchanged; when it is taken,
- * the record gets the `<sourceDir>-<uuid>-<file>` name the relay quarantine
- * path uses.
+ * a fresh name is chosen.
  */
 function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: string): string {
-  const taken = (name: string) => existsSync(join(dlqDir, name)) || existsSync(join(dlqDir, `${name}.reason`));
+  const taken = (name: string) => lstatTaken(join(dlqDir, name)) || lstatTaken(join(dlqDir, `${name}.reason`));
   if (!taken(filename)) return filename;
-  let name = filename;
+  let name: string;
   do {
     name = `${sourceDir}-${randomUUID()}-${filename}`;
   } while (taken(name));
@@ -1308,14 +1318,54 @@ function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: strin
 }
 
 /**
- * Move a record into dlq/ under a name free of an existing record and sidecar,
- * and return that name.
+ * Publish a record into dlq/ under a free name and remove the source. When a
+ * class is given, its `.reason` sidecar is created under the same name. Both
+ * the record (link(2)) and the sidecar (O_EXCL) are created exclusively, so a
+ * concurrent move cannot overwrite an existing entry; a name taken after the
+ * occupancy check moves to the next candidate. The source stays in place until
+ * publication succeeds. This backs the CLI's moves into dlq/: lease recovery,
+ * `nackMessage`, a rejected new/ record and a placement-mismatch rejection.
  */
+function publishToDlq(sourcePath: string, dlqDir: string, cls?: PromoteRejectClass, reason?: string): string {
+  const sourceDir = basename(dirname(sourcePath));
+  const filename = basename(sourcePath);
+  let name = collisionFreeDlqName(dlqDir, sourceDir, filename);
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const target = join(dlqDir, name);
+    let linked = false;
+    try {
+      linkSync(sourcePath, target);
+      linked = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    if (linked) {
+      if (cls === undefined) {
+        unlinkSync(sourcePath);
+        return name;
+      }
+      try {
+        writeFileSync(join(dlqDir, `${name}.reason`), reasonSidecarText(cls, reason ?? ""), { encoding: "utf-8", flag: "wx" });
+      } catch (err) {
+        unlinkSync(target);
+        if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+          name = collisionFreeDlqName(dlqDir, sourceDir, filename);
+          continue;
+        }
+        throw err;
+      }
+      unlinkSync(sourcePath);
+      return name;
+    }
+    name = collisionFreeDlqName(dlqDir, sourceDir, filename);
+  }
+  throw new Error(`could not publish ${filename} into dlq/ after 64 attempts`);
+}
+
+/** Move a record into dlq/ under a free name and return that name. */
 function moveToDlq(sourcePath: string, dlqDir: string): string {
-  const targetName = collisionFreeDlqName(dlqDir, basename(dirname(sourcePath)), basename(sourcePath));
-  const target = join(dlqDir, targetName);
-  if (sourcePath !== target && existsSync(sourcePath)) renameSync(sourcePath, target);
-  return targetName;
+  if (!lstatTaken(sourcePath)) return basename(sourcePath);
+  return publishToDlq(sourcePath, dlqDir);
 }
 
 /** Read the class + reason from a dlq sidecar, if present. */
@@ -1376,8 +1426,7 @@ export function deadLetterUndelivered(
  * Dead-letter a record to dlq/ with a `.reason` sidecar. Works from new/, tmp/
  * or dlq/. A record already in dlq/ keeps a retryable sidecar and replaces it
  * only with a terminal class. Derives the sibling directories from the record's
- * own path, so promotion is correct for ANY mail root (the plugin passes its own
- * configured mailDir, not TPS_MAIL_DIR).
+ * own path.
  */
 function rejectToDlq(
   dirs: { fresh: string; tmp: string; cur: string; dlq: string },
@@ -1403,8 +1452,7 @@ function rejectToDlq(
       if (!existsSync(sidecar) || !RETRYABLE_REJECT_CLASSES.has(cls)) writeReasonSidecar(dirs.dlq, filename, cls, reason);
       return;
     }
-    const targetName = moveToDlq(sourcePath, dirs.dlq);
-    writeReasonSidecar(dirs.dlq, targetName, cls, reason);
+    publishToDlq(sourcePath, dirs.dlq, cls, reason);
   } catch (err: any) {
     console.error(`[mail] failed to dead-letter ${filename}: ${err?.message ?? err}`);
   } finally { relayLock?.release(); }
@@ -1770,10 +1818,12 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       const rejectMismatch = (): PromoteReject => {
         if (!replay.ownsPendingPlacement(envelope.messageId, filename)) return refuseCollision();
         mkdirSync(dirs.dlq, { recursive: true });
-        writeReasonSidecar(dirs.dlq, filename, "unverified", "placement-copy-mismatch");
-        syncMailFile(join(dirs.dlq, `${filename}.reason`));
         const target = join(dirs.dlq, filename);
-        if (filePath !== target) renameSync(filePath, target);
+        const dlqName = filePath === target
+          ? filename
+          : publishToDlq(filePath, dirs.dlq, "unverified", "placement-copy-mismatch");
+        if (filePath === target) writeReasonSidecar(dirs.dlq, filename, "unverified", "placement-copy-mismatch");
+        syncMailFile(join(dirs.dlq, `${dlqName}.reason`));
         rmSync(curPath, { force: true });
         if (!isConfirmedAbsent(curPath)) throw new Error("placement copy removal unavailable");
         replay.finishPlacement(envelope.messageId, filename);

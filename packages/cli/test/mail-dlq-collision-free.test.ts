@@ -9,7 +9,8 @@
  * Expected: the original message and sidecar stay byte-identical and are
  * delivered on a later check.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -19,6 +20,10 @@ import { buildSignedEnvelope, startStubFlair, writeKeyFile, type StubFlair } fro
 const FLINT_SEED = Buffer.alloc(32, 0x01);
 const KERN_SEED = Buffer.alloc(32, 0x02);
 const SEEDS = { flint: FLINT_SEED, kern: KERN_SEED };
+
+afterEach(() => {
+  mock.restore();
+});
 
 describe("dlq quarantine vs same-named retryable source", () => {
   let tempRoot: string;
@@ -39,6 +44,7 @@ describe("dlq quarantine vs same-named retryable source", () => {
   });
 
   afterEach(() => {
+    mock.restore();
     stub.stop();
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -128,5 +134,146 @@ describe("dlq quarantine vs same-named retryable source", () => {
     process.env.FLAIR_URL = stub.url;
     const later = await checkMessages("kern");
     expect(later.map((m) => m.body)).toContain("original during outage");
+  });
+
+  function strayNew(body: string): { inbox: ReturnType<typeof getInbox>; path: string } {
+    const inbox = getInbox("kern");
+    mkdirSync(inbox.fresh, { recursive: true });
+    const path = join(inbox.fresh, "record.json");
+    writeFileSync(path, JSON.stringify({ id: `stray-${body}`, from: "flint", to: "kern", body, timestamp: new Date().toISOString(), read: false }, null, 2));
+    return { inbox, path };
+  }
+
+  /** Record every dlq target the move attempts, so an occupied name is never tried. */
+  function linkTargets(): string[] {
+    const targets: string[] = [];
+    const realLink = fs.linkSync;
+    spyOn(fs, "linkSync").mockImplementation((src, dest) => {
+      targets.push(String(dest));
+      return realLink(src, dest);
+    });
+    return targets;
+  }
+
+  test("record-only occupancy in dlq/ moves the incoming record to a new name", async () => {
+    const { inbox, path } = strayNew("record-only stray");
+    const plain = join(inbox.dlq, "record.json");
+    mkdirSync(inbox.dlq, { recursive: true });
+    const existing = JSON.stringify({ id: "existing", from: "flint", to: "kern", body: "existing dlq record", timestamp: new Date().toISOString() });
+    writeFileSync(plain, existing);
+    const targets = linkTargets();
+
+    expect((await promote("kern", path)).ok).toBe(false);
+
+    expect(targets).not.toContain(plain);
+    expect(readFileSync(plain, "utf-8")).toBe(existing);
+    expect(readdirSync(inbox.fresh)).not.toContain("record.json");
+    const moved = json(inbox.dlq).filter((f) => f !== "record.json");
+    expect(moved).toHaveLength(1);
+    expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("record-only stray");
+    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+  });
+
+  test("sidecar-only occupancy in dlq/ moves the incoming record to a new name", async () => {
+    const { inbox, path } = strayNew("sidecar-only stray");
+    const plainSidecar = join(inbox.dlq, "record.json.reason");
+    mkdirSync(inbox.dlq, { recursive: true });
+    const existingSidecar = "class: verify-unavailable\nPromote rejected at 2026-01-01T00:00:00.000Z\nReason: outage\n";
+    writeFileSync(plainSidecar, existingSidecar);
+    const targets = linkTargets();
+
+    expect((await promote("kern", path)).ok).toBe(false);
+
+    expect(targets).not.toContain(join(inbox.dlq, "record.json"));
+    expect(readFileSync(plainSidecar, "utf-8")).toBe(existingSidecar);
+    expect(readdirSync(inbox.fresh)).not.toContain("record.json");
+    const moved = json(inbox.dlq).filter((f) => f !== "record.json");
+    expect(moved).toHaveLength(1);
+    expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("sidecar-only stray");
+    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+  });
+
+  test("a dangling symlink at the plain dlq name is treated as occupied", async () => {
+    const { inbox, path } = strayNew("dangling stray");
+    mkdirSync(inbox.dlq, { recursive: true });
+    const plain = join(inbox.dlq, "record.json");
+    const target = join(inbox.dlq, "missing-target.json");
+    fs.symlinkSync(target, plain);
+    const targets = linkTargets();
+
+    expect((await promote("kern", path)).ok).toBe(false);
+
+    expect(targets).not.toContain(plain);
+    expect(fs.readlinkSync(plain)).toBe(target);
+    expect(readdirSync(inbox.fresh)).not.toContain("record.json");
+    const moved = json(inbox.dlq).filter((f) => f !== "record.json");
+    expect(moved).toHaveLength(1);
+    expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("dangling stray");
+    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
+  });
+
+  test("a terminal re-rejection replaces a retryable sidecar under the same name", async () => {
+    const inbox = getInbox("kern");
+    mkdirSync(inbox.dlq, { recursive: true });
+    const name = "record.json";
+    const record = JSON.stringify({ id: "terminal-stray", from: "flint", to: "kern", body: "not a signed envelope", timestamp: new Date().toISOString(), read: false });
+    writeFileSync(join(inbox.dlq, name), record);
+    writeFileSync(join(inbox.dlq, `${name}.reason`), "class: verify-unavailable\nPromote rejected at 2026-01-01T00:00:00.000Z\nReason: outage\n");
+    process.env.FLAIR_URL = stub.url;
+
+    await checkMessages("kern");
+
+    expect(readFileSync(join(inbox.dlq, name), "utf-8")).toBe(record);
+    expect(readFileSync(join(inbox.dlq, `${name}.reason`), "utf-8")).toContain("class: invalid");
+  });
+
+  test("a second signed retryable record quarantined under a new name re-drives later", async () => {
+    const { inbox, file } = await retryableOriginal();
+    const secondEnvelope = buildSignedEnvelope("flint", "kern", "second during outage", { flint: FLINT_SEED });
+    const second = { id: "second-id", from: "flint", to: "kern", body: JSON.stringify(secondEnvelope), timestamp: secondEnvelope.timestamp, read: false };
+    writeFileSync(join(inbox.fresh, file), JSON.stringify(second, null, 2));
+
+    expect((await checkMessages("kern")).length).toBe(0);
+    const entries = json(inbox.dlq);
+    expect(entries).toHaveLength(2);
+    const renamed = entries.find((n) => n !== file)!;
+    expect(readFileSync(join(inbox.dlq, `${renamed}.reason`), "utf-8")).toContain("class: verify-unavailable");
+    expect(readdirSync(inbox.fresh)).not.toContain(file);
+
+    process.env.FLAIR_URL = stub.url;
+    const later = await checkMessages("kern");
+    expect(later.map((m) => m.body)).toEqual(expect.arrayContaining(["original during outage", "second during outage"]));
+  });
+
+  test("a concurrent nackMessage that takes the chosen name leaves both records", async () => {
+    const { inbox, path } = strayNew("not a signed envelope");
+    mkdirSync(inbox.cur, { recursive: true });
+    writeFileSync(join(inbox.cur, "record.json"), JSON.stringify({ id: "record-b", from: "flint", to: "kern", body: "competing nack", timestamp: new Date().toISOString(), read: false }, null, 2));
+
+    const realLink = fs.linkSync;
+    let injected = false;
+    let inInjection = false;
+    spyOn(fs, "linkSync").mockImplementation((src, dest) => {
+      if (!inInjection && !injected && String(src).endsWith(join("new", "record.json")) && String(dest).endsWith(join("dlq", "record.json"))) {
+        injected = true;
+        inInjection = true;
+        try {
+          expect(nackMessage("kern", "record-b", "permanent failure", "permanent")).not.toBeNull();
+        } finally {
+          inInjection = false;
+        }
+      }
+      return realLink(src, dest);
+    });
+
+    expect((await promote("kern", path)).ok).toBe(false);
+
+    expect(readFileSync(join(inbox.dlq, "record.json"), "utf-8")).toContain("competing nack");
+    expect(readdirSync(inbox.fresh)).not.toContain("record.json");
+    expect(readdirSync(inbox.cur)).not.toContain("record.json");
+    const moved = json(inbox.dlq).filter((f) => f !== "record.json");
+    expect(moved).toHaveLength(1);
+    expect(readFileSync(join(inbox.dlq, moved[0]!), "utf-8")).toContain("not a signed envelope");
+    expect(readFileSync(join(inbox.dlq, `${moved[0]}.reason`), "utf-8")).toContain("class: invalid");
   });
 });
