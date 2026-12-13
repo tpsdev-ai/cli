@@ -93,11 +93,11 @@ test("promotion delivers with the public key registered by agent create", async 
     expect(fs.readdirSync(inbox.cur)).toHaveLength(1);
     const invalid = buildSignedEnvelope(id, "kern", "invalid", { [id]: Buffer.alloc(32, 9) });
     const invalidSource = sendMessage("kern", JSON.stringify(invalid), id).filePath;
-    const link = fs.linkSync;
+    const rename = fs.renameSync;
     let attempted = false;
-    const quarantineFault = spyOn(fs, "linkSync").mockImplementation((...args: Parameters<typeof link>) => {
+    const quarantineFault = spyOn(fs, "renameSync").mockImplementation((...args: Parameters<typeof rename>) => {
       if (String(args[1]).startsWith(inbox.dlq)) { attempted = true; throw new Error("dlq unavailable"); }
-      return link(...args);
+      return rename(...args);
     });
     try {
       expect(await promote("kern", invalidSource)).toMatchObject({ ok: false, class: "invalid" });
