@@ -2246,7 +2246,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // Keep this pass's throwing sources and sidecars available for a later retry.
+  // This check's automatic GC skips dlq/ files named like a source whose promotion threw in this
+  // pass (matched by file name), with their sidecars, so a later pass can retry them.
   try { gcMessagesImpl(agent, "24h", undefined, "48h", failedDlqFiles); } catch { /* preserve delivery on GC errors */ }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));

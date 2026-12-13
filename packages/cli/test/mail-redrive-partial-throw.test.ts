@@ -38,9 +38,8 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
     fs.writeFileSync(`${dst}.reason`, "class: verify-unavailable\n"); // retryable, e.g. after a Flair outage
     bodyOf.set(name, body);
   }
-  // Whichever entry redriveRetryable lists SECOND becomes a relayed record whose
-  // relay-acceptance stripe cannot be created (a file squats the lock root), so
-  // promote() throws from tryAcquireRelayMoveLock with one entry committed before it and one after it.
+  // Mark the middle of the three seeded retryable entries as relayed.
+  // A file at the relay lock root makes tryAcquireRelayMoveLock throw.
   const order = fs.readdirSync(inbox.dlq, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => e.name);
   expect(order).toHaveLength(3);
   const middle = join(inbox.dlq, order[1]!);
