@@ -119,7 +119,19 @@ test("checkMessages reports both throwing retryable records and delivers them af
   fs.writeFileSync(sibling, JSON.stringify({ ...siblingRecord, timestamp: expired, receivedAt: expired, read: true, ackedAt: expired }));
   const siblingSnapshot = fs.readFileSync(sibling, "utf8");
 
+  // Stage an expired, signed record in new/ during this poll's first failure
+  // diagnostic: it is present when automatic GC would run and must survive.
+  let delayed = "";
+  let delayedSnapshot = "";
+  stderr.mockImplementationOnce(() => {
+    delayed = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", "delayed", { flint: seed })), "flint").filePath;
+    const record = JSON.parse(fs.readFileSync(delayed, "utf8"));
+    fs.writeFileSync(delayed, JSON.stringify({ ...record, timestamp: expired, receivedAt: expired }));
+    delayedSnapshot = fs.readFileSync(delayed, "utf8");
+  });
   expect(await checkMessages("kern")).toEqual([]);
+  expect(delayed).toContain(`${inbox.fresh}`);
+  expect(fs.readFileSync(delayed, "utf8")).toBe(delayedSnapshot);
   for (const [index, path] of sources.entries()) {
     expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
     expect(fs.readFileSync(`${path}.reason`, "utf8")).toBe("class: verify-unavailable\n");
@@ -127,7 +139,7 @@ test("checkMessages reports both throwing retryable records and delivers them af
   expect(fs.readFileSync(sibling, "utf8")).toBe(siblingSnapshot);
 
   fs.rmSync(join(root, ".relay-accept-locks"));
-  expect((await checkMessages("kern")).map((r) => r.body).sort()).toEqual(["failure-a", "failure-b"]);
+  expect((await checkMessages("kern")).map((r) => r.body).sort()).toEqual(["delayed", "failure-a", "failure-b"]);
   expect(fs.existsSync(sibling)).toBe(false);
   expect(await checkMessages("kern")).toEqual([]);
   for (const path of sources) {
