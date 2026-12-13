@@ -1,0 +1,1 @@
+- **Lease recovery, a permanent nack and a rejected `new/` record use a collision-free `dlq/` name when the filename is already taken.** A collision-free name does not overwrite an existing `dlq/` record or its `<file>.reason` sidecar, and a record already in `dlq/` keeps a retryable sidecar for a later check to re-drive. ([#1151](https://github.com/tpsdev-ai/cli/issues/1151))

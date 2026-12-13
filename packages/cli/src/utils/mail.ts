@@ -1291,6 +1291,33 @@ function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteReject
   );
 }
 
+/**
+ * A dlq/ filename that is free of both an existing record and its `.reason`
+ * sidecar. When `filename` is free it is returned unchanged; when it is taken,
+ * the record gets the `<sourceDir>-<uuid>-<file>` name the relay quarantine
+ * path uses.
+ */
+function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: string): string {
+  const taken = (name: string) => existsSync(join(dlqDir, name)) || existsSync(join(dlqDir, `${name}.reason`));
+  if (!taken(filename)) return filename;
+  let name = filename;
+  do {
+    name = `${sourceDir}-${randomUUID()}-${filename}`;
+  } while (taken(name));
+  return name;
+}
+
+/**
+ * Move a record into dlq/ under a name free of an existing record and sidecar,
+ * and return that name.
+ */
+function moveToDlq(sourcePath: string, dlqDir: string): string {
+  const targetName = collisionFreeDlqName(dlqDir, basename(dirname(sourcePath)), basename(sourcePath));
+  const target = join(dlqDir, targetName);
+  if (sourcePath !== target && existsSync(sourcePath)) renameSync(sourcePath, target);
+  return targetName;
+}
+
 /** Read the class + reason from a dlq sidecar, if present. */
 function readReasonSidecar(dlqDir: string, filename: string): { cls: PromoteRejectClass; reason: string } | null {
   try {
@@ -1347,9 +1374,10 @@ export function deadLetterUndelivered(
 
 /**
  * Dead-letter a record to dlq/ with a `.reason` sidecar. Works from new/, tmp/
- * or dlq/ (re-rejection updates the sidecar in place). Derives the sibling
- * directories from the record's own path, so promotion is correct for ANY mail
- * root (the plugin passes its own configured mailDir, not TPS_MAIL_DIR).
+ * or dlq/. A record already in dlq/ keeps a retryable sidecar and replaces it
+ * only with a terminal class. Derives the sibling directories from the record's
+ * own path, so promotion is correct for ANY mail root (the plugin passes its own
+ * configured mailDir, not TPS_MAIL_DIR).
  */
 function rejectToDlq(
   dirs: { fresh: string; tmp: string; cur: string; dlq: string },
@@ -1368,9 +1396,15 @@ function rejectToDlq(
       if (!relayLock) return;
     }
     mkdirSync(dirs.dlq, { recursive: true });
-    const target = join(dirs.dlq, filename);
-    if (sourcePath !== target && existsSync(sourcePath)) renameSync(sourcePath, target);
-    writeReasonSidecar(dirs.dlq, filename, cls, reason);
+    if (dirname(sourcePath) === dirs.dlq) {
+      // Already quarantined: a retryable sidecar stays as it is (the entry is
+      // re-driven either way); a terminal class still replaces it.
+      const sidecar = join(dirs.dlq, `${filename}.reason`);
+      if (!existsSync(sidecar) || !RETRYABLE_REJECT_CLASSES.has(cls)) writeReasonSidecar(dirs.dlq, filename, cls, reason);
+      return;
+    }
+    const targetName = moveToDlq(sourcePath, dirs.dlq);
+    writeReasonSidecar(dirs.dlq, targetName, cls, reason);
   } catch (err: any) {
     console.error(`[mail] failed to dead-letter ${filename}: ${err?.message ?? err}`);
   } finally { relayLock?.release(); }
@@ -2351,8 +2385,8 @@ export function nackMessage(agent: string, id: string, reason: string, type: "tr
     return msg;
   }, { mailboxRoot: mailboxRoot(agent), reserveRelayMove: type === "permanent", withholdPlacement: true, afterWrite: () => {
     if (type === "permanent") {
-      const target = join(getInbox(agent).dlq, path.split("/").pop()!);
-      renameSync(path, target);
+      const dlq = getInbox(agent).dlq;
+      if (dirname(path) !== dlq) moveToDlq(path, dlq);
     }
   } });
   // cli#617 slice (b): as ackMessageAtPath, under the nack's own lock.
