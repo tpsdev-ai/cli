@@ -1891,20 +1891,25 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
  * before and after a throwing entry. Throws from individual promotions are logged.
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
-  return redriveRetryableImpl(agent, dlqDir, verify, new Set());
+  return redriveRetryableImpl(agent, dlqDir, verify, new Map());
 }
 
-async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig, failedDlqFiles: Set<string>): Promise<PromoteOk[]> {
+type FailedDlqSources = Map<string, Pick<BigIntStats, "dev" | "ino">>;
+
+async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig, failedDlqSources: FailedDlqSources): Promise<PromoteOk[]> {
   assertValidAgentId(agent);
   const promoted: PromoteOk[] = [];
   for (const f of listMessageFiles(dlqDir)) {
     const side = readReasonSidecar(dlqDir, f);
     if (!side || !RETRYABLE_REJECT_CLASSES.has(side.cls)) continue;
+    const sourcePath = resolve(dlqDir, f);
+    let sourceIdentity: Pick<BigIntStats, "dev" | "ino"> | undefined;
+    try { sourceIdentity = statSync(sourcePath, { bigint: true }); } catch { sourceIdentity = undefined; }
     let result: PromoteResult;
     try {
-      result = await promote(agent, join(dlqDir, f), verify);
+      result = await promote(agent, sourcePath, verify);
     } catch (err) {
-      failedDlqFiles.add(f);
+      if (sourceIdentity) failedDlqSources.set(sourcePath, sourceIdentity);
       console.error(`[mail] re-drive of ${f} failed; left in dlq/ for a later pass: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
@@ -2177,8 +2182,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   // 2. Self-heal: re-drive quarantined RETRYABLE entries (a Flair outage or a
   //    transient storage fault). Terminal rejects (invalid/wrong-recipient/
   //    replay) are NOT retried.
-  const failedDlqFiles = new Set<string>();
-  for (const result of await redriveRetryableImpl(agent, inbox.dlq, verify, failedDlqFiles)) messages.push(result.message);
+  const failedDlqSources: FailedDlqSources = new Map();
+  for (const result of await redriveRetryableImpl(agent, inbox.dlq, verify, failedDlqSources)) messages.push(result.message);
 
   try {
     archiveOldCur(agent);
@@ -2246,9 +2251,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // This check's automatic GC skips dlq/ files named like a source whose promotion threw in this
-  // pass (matched by file name), with their sidecars, so a later pass can retry them.
-  try { gcMessagesImpl(agent, "24h", undefined, "48h", failedDlqFiles); } catch { /* preserve delivery on GC errors */ }
+  // This check's automatic GC skips the failed source by path and file identity,
+  // retaining it with its sidecar so a later pass can retry it.
+  try { gcMessagesImpl(agent, "24h", undefined, "48h", failedDlqSources); } catch { /* preserve delivery on GC errors */ }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
 }
@@ -2360,7 +2365,7 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
   return gcMessagesImpl(agent, maxAge, prNumber, hardTtl);
 }
 
-function gcMessagesImpl(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h", excludedDlqFiles: ReadonlySet<string> = new Set()): number {
+function gcMessagesImpl(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h", failedDlqSources: ReadonlyMap<string, Pick<BigIntStats, "dev" | "ino">> = new Map()): number {
   const agents = agent ? [agent] : (existsSync(getMailDir()) ? readdirSync(getMailDir()).filter((d) => existsSync(join(getMailDir(), d, "cur"))) : []);
   let removed = 0;
   const doneCutoff = Date.now() - parseDurationMs(maxAge, 24 * 60 * 60 * 1000);
@@ -2372,9 +2377,14 @@ function gcMessagesImpl(agent?: string, maxAge = "24h", prNumber?: number, hardT
     try {
       for (const dir of [inbox.fresh, inbox.cur, inbox.dlq]) {
         for (const file of listMessageFiles(dir, dir === inbox.fresh)) {
-          if (dir === inbox.dlq && excludedDlqFiles.has(file)) continue;
-          if (mailboxReplayStore(inbox.root).hasPendingFile(file)) continue;
           const full = join(dir, file);
+          const sourceIdentity = dir === inbox.dlq ? failedDlqSources.get(resolve(full)) : undefined;
+          if (sourceIdentity) {
+            let candidateIdentity: BigIntStats;
+            try { candidateIdentity = statSync(full, { bigint: true }); } catch { continue; }
+            if (candidateIdentity.dev === sourceIdentity.dev && candidateIdentity.ino === sourceIdentity.ino) continue;
+          }
+          if (mailboxReplayStore(inbox.root).hasPendingFile(file)) continue;
           const msg = readMessageFile(full);
           const hardTs = Date.parse(msg.receivedAt ?? msg.timestamp);
           const ts = Math.max(hardTs, Date.parse(msg.ackedAt ?? msg.receivedAt ?? msg.timestamp));

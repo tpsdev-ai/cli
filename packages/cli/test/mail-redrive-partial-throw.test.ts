@@ -80,6 +80,45 @@ test("checkMessages retains an expired throwing dlq entry while delivering sibli
   expect([...handedOver].sort()).toEqual(["first", "second", "third"]);
 });
 
+test("automatic GC removes an expired retryable replacement of a throwing source before the next check", async () => {
+  const inbox = getInbox("kern");
+  const src = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", "failed source", { flint: seed })), "flint").filePath;
+  const name = src.split("/").pop()!;
+  const failed = join(inbox.dlq, name);
+  fs.renameSync(src, failed);
+  const record = JSON.parse(fs.readFileSync(failed, "utf8"));
+  fs.writeFileSync(failed, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+  fs.writeFileSync(`${failed}.reason`, "class: verify-unavailable\n");
+  const sourceIdentity = fs.statSync(failed, { bigint: true });
+
+  const replacement = sendMessage("kern", JSON.stringify(buildSignedEnvelope("flint", "kern", "expired replacement", { flint: seed })), "flint").filePath;
+  const staged = join(root, "staged-replacement.json");
+  fs.renameSync(replacement, staged);
+  const expired = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
+  const replacementRecord = JSON.parse(fs.readFileSync(staged, "utf8"));
+  fs.writeFileSync(staged, JSON.stringify({ ...replacementRecord, timestamp: expired, receivedAt: expired }));
+  const replacementIdentity = fs.statSync(staged, { bigint: true });
+  expect(sourceIdentity.dev === replacementIdentity.dev && sourceIdentity.ino === replacementIdentity.ino).toBe(false);
+
+  fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
+  let replaced = false;
+  spyOn(console, "error").mockImplementation((line) => {
+    if (!String(line).includes(`[mail] re-drive of ${name} failed; left in dlq/ for a later pass:`)) return;
+    fs.renameSync(staged, failed);
+    fs.writeFileSync(`${failed}.reason`, "class: verify-unavailable\n");
+    const actual = fs.statSync(failed, { bigint: true });
+    replaced = actual.dev === replacementIdentity.dev && actual.ino === replacementIdentity.ino;
+  });
+
+  expect(await checkMessages("kern")).toEqual([]);
+  expect(replaced).toBe(true);
+  expect(fs.existsSync(staged)).toBe(false);
+  expect(fs.existsSync(failed)).toBe(false);
+  fs.rmSync(join(root, ".relay-accept-locks"));
+  expect(await checkMessages("kern")).toEqual([]);
+  expect(fs.readdirSync(inbox.cur)).toEqual([]);
+});
+
 test("redriveRetryable rejects an invalid agent id before touching dlq records", async () => {
   const inbox = getInbox("kern");
   const snapshots = new Map<string, string>();
