@@ -93,7 +93,15 @@ test("redriveRetryable rejects an invalid agent id before touching dlq records",
     snapshots.set(`${dst}.reason`, fs.readFileSync(`${dst}.reason`, "utf8"));
   }
 
-  await expect(redriveRetryable("a--b", inbox.dlq)).rejects.toThrow("Invalid agent id: a--b");
+  const listings = spyOn(fs, "readdirSync");
+  try {
+    await expect(redriveRetryable("a--b", inbox.dlq))
+      .rejects.toThrow("Invalid agent id: a--b");
+    expect(listings.mock.calls.some(([path]) => path === inbox.dlq))
+      .toBe(false);
+  } finally {
+    listings.mockRestore();
+  }
   expect(fs.readdirSync(inbox.dlq).sort()).toEqual([...snapshots.keys()].map((path) => path.split("/").pop()!).sort());
   for (const [path, contents] of snapshots) expect(fs.readFileSync(path, "utf8")).toBe(contents);
   expect(fs.readdirSync(inbox.cur)).toEqual([]);
