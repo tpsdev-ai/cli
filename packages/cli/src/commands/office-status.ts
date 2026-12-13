@@ -2,7 +2,7 @@
  * office-status.ts — `tps office status`
  *
  * Full office state at a glance:
- *   - Agents in the Agent list: role, model, status, presence status and last
+ *   - Agents in the Agent list: role, runtime, presence status and last
  *     heartbeat on the queried Flair instance (its Presence roster)
  *   - Current activity (Presence's currentTask, else its activity, shown as
  *     "was: <lastActivity>" once Flair reports the activity stale)
@@ -25,6 +25,8 @@ interface FlairAgent {
   agentId?: string;
   name?: string;
   role?: string;
+  kind?: string;
+  runtime?: string | null;
   model?: string;
   workspace?: string;
   status?: string;
@@ -45,6 +47,8 @@ export interface OfficeStatusOpts {
   ghAgent?: string;
   json?: boolean;
   noColor?: boolean;
+  /** Show deactivated and human Agent records too. */
+  all?: boolean;
 }
 
 // ── ANSI helpers ──────────────────────────────────────────────────────────────
@@ -56,6 +60,15 @@ const green  = (t: string, nc: boolean) => esc(32, t, nc);
 const yellow = (t: string, nc: boolean) => esc(33, t, nc);
 const cyan   = (t: string, nc: boolean) => esc(36, t, nc);
 const dim    = (t: string, nc: boolean) => esc(2,  t, nc);
+
+/** The mark for a Presence-derived status: one glyph and colour each. */
+function presenceDot(status: PresenceRecord["presenceStatus"], nc: boolean): string {
+  switch (status) {
+    case "active": return green("●", nc);
+    case "idle": return yellow("◐", nc);
+    case "offline": return dim("○", nc);
+  }
+}
 
 /**
  * Replace terminal control characters (C0 0x00-0x1F, DEL 0x7F, C1 0x80-0x9F)
@@ -167,6 +180,10 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   for (const rec of read.status === "ok" ? read.agents : []) presenceByAgent.set(rec.id, rec);
   const state = presenceState(read);
 
+  // The board lists live agents: a deactivated Agent record and a human
+  // record are hidden unless --all is given.
+  const rows = opts.all ? agents : agents.filter((ag) => ag.status !== "deactivated" && ag.kind !== "human");
+
   const lastSeenText = (id: string): string => {
     if (state === "unavailable") return "unavailable";
     const rec = presenceByAgent.get(id);
@@ -189,11 +206,13 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
 
   // JSON output
   if (opts.json) {
-    const out = agents.map(ag => {
+    const out = rows.map(ag => {
       const id = ag.id ?? ag.agentId ?? "?";
+      const rec = presenceByAgent.get(id);
       return {
         id, name: ag.name, role: ag.role, model: ag.model, status: ag.status,
-        presence: presenceByAgent.get(id) ?? null,
+        runtime: rec?.runtime ?? null,
+        presence: rec ?? null,
         lastSeen: lastSeenText(id),
         doing: doingText(id),
         presenceState: state,
@@ -211,22 +230,22 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   console.log(`${bold("⚒️  TPS Office", nc)}  ${dim(now, nc)}`);
   console.log(dim("─".repeat(74), nc));
   console.log(
-    dim(`  ${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"MODEL".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
+    dim(`  ${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
   );
   console.log(dim("─".repeat(74), nc));
 
-  for (const ag of agents) {
+  for (const ag of rows) {
     const id   = ag.id ?? ag.agentId ?? "?";
     const name = visibleControls(ag.name ?? id).padEnd(12);
     const role = visibleControls(ag.role ?? "?").padEnd(26);
-    const model= visibleControls((ag.model ?? "?").split("/").pop() ?? "?").padEnd(18);
     const rec  = presenceByAgent.get(id);
+    const runtime = visibleControls(rec?.runtime ?? "—").padEnd(18);
     const lastSeen = visibleControls(lastSeenText(id));
     const doing = visibleControls(doingText(id) ?? "—");
-    const dot  = ag.status === "active" ? green("●", nc) : yellow("○", nc);
+    const dot  = state === "unavailable" ? dim("?", nc) : rec ? presenceDot(rec.presenceStatus, nc) : dim("·", nc);
     const doingColored = state !== "unavailable" && rec?.currentTask ? cyan(doing, nc) : dim(doing, nc);
 
-    console.log(`${dot} ${cyan(name, nc)} ${role} ${dim(model, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
+    console.log(`${dot} ${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
 
     // Sub-lines: git + cursor
     const git = gitBranchStatus(ag.workspace);

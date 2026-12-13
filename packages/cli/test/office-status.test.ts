@@ -78,6 +78,35 @@ function baseOpts() {
   return { flairUrl: stub.url, agentId: "viewer-a", keyPath, noColor: true };
 }
 
+const VIEWER = "viewer-a";
+const AGENT_LIST = [
+  { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+  { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
+];
+
+/**
+ * Run office status against a viewer whose Presence read is answered by
+ * `answer`; return the output. `afterAgentRead` runs once the Agent list has
+ * been answered, before the Presence read.
+ */
+async function status(
+  answer: FlairRoutes,
+  opts: { json?: boolean; all?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
+): Promise<string> {
+  stub.stop();
+  output.length = 0;
+  const key = writeKeyFile(root, VIEWER, SEED);
+  stub = installStubFlairFetch({ [VIEWER]: SEED }, (req, url, caller) => {
+    if (url.pathname === "/Agent/") {
+      opts.afterAgentRead?.(key);
+      return Response.json(opts.agents ?? AGENT_LIST);
+    }
+    return url.pathname === "/Presence" ? answer(req, url, caller) : undefined;
+  });
+  await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: true, json: opts.json, all: opts.all });
+  return output.join("\n");
+}
+
 describe("tps office status", () => {
   test("renders agent table from Flair", async () => {
     await runOfficeStatus(baseOpts());
@@ -124,31 +153,6 @@ describe("tps office status", () => {
  * fixtures name no production agent.
  */
 describe("cli#622 — office status reads the Presence roster", () => {
-  const VIEWER = "viewer-a";
-  const AGENT_LIST = [
-    { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
-    { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
-  ];
-
-  /**
-   * Run office status against a viewer whose Presence read is answered by
-   * `answer`; return the output. `afterAgentRead` runs once the Agent list has
-   * been answered, before the Presence read.
-   */
-  async function status(answer: FlairRoutes, opts: { json?: boolean; afterAgentRead?: (keyPath: string) => void } = {}): Promise<string> {
-    stub.stop();
-    output.length = 0;
-    const key = writeKeyFile(root, VIEWER, SEED);
-    stub = installStubFlairFetch({ [VIEWER]: SEED }, (req, url, caller) => {
-      if (url.pathname === "/Agent/") {
-        opts.afterAgentRead?.(key);
-        return Response.json(AGENT_LIST);
-      }
-      return url.pathname === "/Presence" ? answer(req, url, caller) : undefined;
-    });
-    await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: true, json: opts.json });
-    return output.join("\n");
-  }
   const row = (out: string, name: string) => out.split("\n").find((line) => line.includes(` ${name} `)) ?? "";
   const jsonAgents = () =>
     (JSON.parse(output.filter((l) => !l.startsWith("[ERR] ")).join("\n")) as { agents: Array<Record<string, any>> }).agents;
@@ -272,7 +276,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
     const agents = jsonAgents();
     expect(agents.map((a) => a.presenceState)).toEqual(["ok", "ok"]);
     expect(Object.keys(agents[0]!.presence).sort()).toEqual(
-      ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus"],
+      ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus", "runtime"],
     );
     expect(agents[0]!.presence.presenceStatus).toBe("idle");
     expect(agents[0]!.lastSeen).toBe("idle (5m ago)");
@@ -280,6 +284,81 @@ describe("cli#622 — office status reads the Presence roster", () => {
     expect(agents[1]!.presence).toBeNull();
     expect(agents[1]!.lastSeen).toBe("no presence on this instance");
     expect(agents[1]!.doing).toBeNull();
+  });
+});
+
+/**
+ * cli#1153 — the board's columns come from the Presence roster and its own
+ * rows: the dot from Flair's derived status, RUNTIME from Presence.runtime, and
+ * deactivated and human Agent records hidden unless --all is given.
+ */
+describe("cli#1153 — office board columns", () => {
+  const row = (out: string, name: string) => out.split("\n").find((line) => line.includes(` ${name} `)) ?? "";
+  const jsonAgents = () =>
+    (JSON.parse(output.filter((l) => !l.startsWith("[ERR] ")).join("\n")) as { agents: Array<Record<string, any>> }).agents;
+  /** The RUNTIME cell: 2 columns of dot + name (12) and role (26), each padded and followed by a space. */
+  const runtimeCell = (line: string) => line.slice(42, 60).trim();
+
+  test("a roster with an unknown activity and an unknown last activity renders every row and serves both values", async () => {
+    const out = await status(presenceRoute([
+      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
+    ]));
+    expect(out).not.toContain("Cannot read Presence");
+    expect(row(out, "Agent A")).toContain("waiting");
+    expect(row(out, "Agent B")).toContain("was: standup");
+  });
+
+  test("the dot shows each Presence-derived status and a distinct mark for no presence, not Agent.status", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
+      { id: "agent-c", name: "Agent C", role: "engineer", status: "active" },
+      { id: "agent-d", name: "Agent D", role: "engineer", status: "active" },
+    ];
+    const out = await status(presenceRoute([
+      beat("agent-a", 0.5),
+      beat("agent-b", 5),
+      beat("agent-c", 3 * 1440),
+    ]), { agents });
+    const dots = ["Agent A", "Agent B", "Agent C", "Agent D"].map((name) => row(out, name).split(" ")[0]);
+    expect(dots).toEqual(["●", "◐", "○", "·"]);
+    expect(new Set(dots).size).toBe(4);
+  });
+
+  test("the RUNTIME column shows Presence.runtime and — when the field is absent", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
+    ];
+    const out = await status(presenceRoute([
+      beat("agent-a", 0.5, { runtime: "openclaw" }),
+      beat("agent-b", 0.5),
+    ]), { agents });
+    expect(out).toContain("RUNTIME");
+    expect(out).not.toContain("MODEL");
+    expect(runtimeCell(row(out, "Agent A"))).toBe("openclaw");
+    expect(runtimeCell(row(out, "Agent B"))).toBe("—");
+  });
+
+  test("a deactivated Agent record and a human record are hidden by default and shown with --all", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: "deactivated" },
+      { id: "agent-c", name: "Agent C", role: "coordinator", kind: "human", status: "active" },
+    ];
+    const live = await status(presenceRoute([]), { agents });
+    expect(live).toContain("Agent A");
+    expect(live).not.toContain("Agent B");
+    expect(live).not.toContain("Agent C");
+    const every = await status(presenceRoute([]), { agents, all: true });
+    expect(every).toContain("Agent B");
+    expect(every).toContain("Agent C");
+
+    await status(presenceRoute([]), { agents, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a"]);
+    await status(presenceRoute([]), { agents, all: true, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a", "agent-b", "agent-c"]);
   });
 });
 

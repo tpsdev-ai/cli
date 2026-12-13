@@ -70,9 +70,23 @@ describe("cli#622 — readPresence", () => {
     ]);
     for (const agent of read.agents) {
       expect(Object.keys(agent).sort()).toEqual(
-        ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus"],
+        ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus", "runtime"],
       );
     }
+  });
+
+  test("a roster with an unknown activity value and an unknown last activity keeps every record and serves the values unchanged", async () => {
+    const rows = [
+      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
+    ];
+    const { url } = serve(presenceRoute(rows));
+    const read = await readPresence({ flairUrl: url, sign: requestSigner(VIEWER, SEED) });
+    if (read.status !== "ok") throw new Error(`expected ok, got ${read.reason}`);
+    expect(read.agents.map((a) => [a.id, a.activity, a.lastActivity])).toEqual([
+      ["agent-a", "waiting", "waiting"],
+      ["agent-b", "idle", "standup"],
+    ]);
   });
 
   test.each([
@@ -137,10 +151,9 @@ describe("cli#622 — readPresence", () => {
     ["a missing status", corrupt(0, { presenceStatus: undefined }), invalid("presenceStatus")],
     ["a heartbeat time that is not a number", corrupt(0, { lastHeartbeatAt: "1700000000000" }), invalid("lastHeartbeatAt")],
     ["a missing heartbeat time", corrupt(0, { lastHeartbeatAt: null }), invalid("lastHeartbeatAt")],
-    ["an activity outside Flair's vocabulary", corrupt(0, { activity: "sleeping" }), invalid("activity")],
     ["a missing activity", corrupt(0, { activity: undefined }), invalid("activity")],
-    ["a last activity outside Flair's vocabulary", corrupt(0, { lastActivity: "sleeping" }), invalid("lastActivity")],
     ["a missing last activity", corrupt(0, { lastActivity: undefined }), invalid("lastActivity")],
+    ["a runtime that is not a string", corrupt(0, { runtime: 7 }), invalid("runtime")],
     ["an activityFresh that is not a boolean", corrupt(0, { activityFresh: "true" }), invalid("activityFresh")],
     ["a missing activityFresh", corrupt(0, { activityFresh: undefined }), invalid("activityFresh")],
     ["a current task that is not a string", corrupt(0, { currentTask: 42 }), invalid("currentTask")],

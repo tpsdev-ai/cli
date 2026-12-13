@@ -33,10 +33,12 @@
  *
  * Validation covers every field the reader returns, and is all or nothing. The
  * whole read is `unavailable` when one record has such a field missing or
- * invalid (a status or activity outside Flair's vocabulary, a heartbeat time
- * that is not a finite number, or a current task other than null or the output
- * of slicing a non-empty trimmed string to 200 characters), or when two records
- * share an id. Cross-field checks reject: stale task/activity (a stale record
+ * invalid (a status outside Flair's vocabulary, a heartbeat time that is not a
+ * finite number, or a current task other than null or the output of slicing a
+ * non-empty trimmed string to 200 characters), or when two records share an
+ * id. Activity and last activity are any string: a value this build does not
+ * know is served unchanged, so one row from a newer Flair does not empty the
+ * roster. Cross-field checks reject: stale task/activity (a stale record
  * with a current task or non-`idle` activity), fresh activity equality (fresh
  * activity differing from lastActivity), and offline freshness (an offline
  * record with fresh activity). Other combinations are not checked, including
@@ -45,11 +47,10 @@
 
 /** Flair's derived presence status (resources/Presence.ts derivePresenceStatus). */
 export type PresenceStatus = "active" | "idle" | "offline";
-/** Flair's activity vocabulary (resources/Presence.ts VALID_ACTIVITIES). */
+/** Flair's activity vocabulary (resources/Presence.ts VALID_ACTIVITIES). The reader also accepts values outside it. */
 export type PresenceActivity = "coding" | "reviewing" | "planning" | "debugging" | "idle";
 
 const PRESENCE_STATUSES: ReadonlySet<string> = new Set<PresenceStatus>(["active", "idle", "offline"]);
-const PRESENCE_ACTIVITIES: ReadonlySet<string> = new Set<PresenceActivity>(["coding", "reviewing", "planning", "debugging", "idle"]);
 /** Flair caps a current task at this many characters (CURRENT_TASK_MAX_LENGTH). */
 const CURRENT_TASK_MAX_LENGTH = 200;
 
@@ -64,9 +65,11 @@ export interface PresenceRecord {
   /** Epoch ms of the agent's last heartbeat. */
   lastHeartbeatAt: number;
   /** The current activity; Flair serves "idle" once the activity is stale. */
-  activity: PresenceActivity;
+  activity: string;
   /** The last activity the agent asserted, fresh or not; Flair serves "idle" when it asserted none. */
-  lastActivity: PresenceActivity;
+  lastActivity: string;
+  /** The agent's runtime from its Agent record, or null when the field is absent. */
+  runtime: string | null;
   /** Flair's verdict: is the activity still current? */
   activityFresh: boolean;
   /** The agent's current task; Flair serves null once the activity is stale. */
@@ -110,9 +113,11 @@ function toPresenceRecord(value: unknown): PresenceRecord | { invalid: string } 
   if (typeof r.id !== "string" || r.id.length === 0) return bad("id");
   if (typeof r.presenceStatus !== "string" || !PRESENCE_STATUSES.has(r.presenceStatus)) return bad("presenceStatus");
   if (typeof r.lastHeartbeatAt !== "number" || !Number.isFinite(r.lastHeartbeatAt)) return bad("lastHeartbeatAt");
-  if (typeof r.activity !== "string" || !PRESENCE_ACTIVITIES.has(r.activity)) return bad("activity");
-  if (typeof r.lastActivity !== "string" || !PRESENCE_ACTIVITIES.has(r.lastActivity)) return bad("lastActivity");
+  if (typeof r.activity !== "string") return bad("activity");
+  if (typeof r.lastActivity !== "string") return bad("lastActivity");
   if (typeof r.activityFresh !== "boolean") return bad("activityFresh");
+  const runtime = r.runtime ?? null;
+  if (runtime !== null && typeof runtime !== "string") return bad("runtime");
   const task = r.currentTask;
   // Flair trims, then slices to the cap; the slice can end in whitespace.
   if (task !== null && (
@@ -133,8 +138,9 @@ function toPresenceRecord(value: unknown): PresenceRecord | { invalid: string } 
     id: r.id,
     presenceStatus: r.presenceStatus as PresenceStatus,
     lastHeartbeatAt: r.lastHeartbeatAt,
-    activity: r.activity as PresenceActivity,
-    lastActivity: r.lastActivity as PresenceActivity,
+    activity: r.activity,
+    lastActivity: r.lastActivity,
+    runtime,
     activityFresh: r.activityFresh,
     currentTask: task,
   };

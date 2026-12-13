@@ -1,0 +1,1 @@
+- **`tps office status` reads its status dot and RUNTIME column from Flair Presence.** Deactivated agents and human records are hidden unless `--all` is given, and an activity value this build does not know is shown as served instead of emptying the board.
