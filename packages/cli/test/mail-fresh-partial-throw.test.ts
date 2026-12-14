@@ -76,11 +76,11 @@ test("checkMessages returns the promotions before and after a throwing one and d
   expect(fs.existsSync(victimPath)).toBe(false);
 });
 
-test("a promotion failure names a file with a line break on one escaped line", async () => {
+test("a promotion failure names a file with a CR and an LF on one escaped line", async () => {
   const inbox = getInbox("agent-a");
   const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "escaped", { "agent-b": seed })), "agent-b").filePath;
   const record = JSON.parse(fs.readFileSync(src, "utf8"));
-  const target = join(inbox.fresh, "line\nbreak.json");
+  const target = join(inbox.fresh, "line\rbreak\nname.json");
   fs.renameSync(src, target);
   fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
   fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
@@ -89,8 +89,110 @@ test("a promotion failure names a file with a line break on one escaped line", a
   expect(await checkMessages("agent-a")).toEqual([]);
   expect(stderr.mock.calls).toHaveLength(1);
   const line = String(stderr.mock.calls[0]![0]);
-  expect(line).toContain("[mail] promotion of line\\nbreak.json failed:");
-  expect(line.includes("\n")).toBe(false);
+  expect(line).toContain("[mail] promotion of line\\rbreak\\nname.json failed:");
   expect(line.includes("\r")).toBe(false);
+  expect(line.includes("\n")).toBe(false);
   expect(fs.existsSync(target)).toBe(true);
+});
+
+test("a promotion failure escapes CR and LF in the error detail", async () => {
+  const detailRoot = join(root, "detail\rhere\nx");
+  fs.mkdirSync(detailRoot);
+  process.env.TPS_MAIL_DIR = detailRoot;
+  const inbox = getInbox("agent-a");
+  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "detail", { "agent-b": seed })), "agent-b").filePath;
+  const record = JSON.parse(fs.readFileSync(src, "utf8"));
+  const target = join(inbox.fresh, "plain.json");
+  fs.renameSync(src, target);
+  fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+  fs.writeFileSync(join(detailRoot, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  expect(await checkMessages("agent-a")).toEqual([]);
+  expect(stderr.mock.calls).toHaveLength(1);
+  const line = String(stderr.mock.calls[0]![0]);
+  expect(line).toContain("[mail] promotion of plain.json failed:");
+  expect(line).toContain("detail\\rhere\\nx");
+  expect(line.includes("\r")).toBe(false);
+  expect(line.includes("\n")).toBe(false);
+  expect(fs.existsSync(target)).toBe(true);
+});
+
+test("one check reports each of two throwing fresh records and delivers both after recovery", async () => {
+  const inbox = getInbox("agent-a");
+  const bodyOf = new Map<string, string>();
+  for (const body of ["first", "second", "third", "fourth"]) {
+    const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", body, { "agent-b": seed })), "agent-b").filePath;
+    bodyOf.set(src.split("/").pop()!, body);
+  }
+  const order = fs.readdirSync(inbox.fresh, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => e.name);
+  expect(order).toHaveLength(4);
+  const throwing = [order[1]!, order[3]!];
+  const snapshots = new Map<string, string>();
+  for (const name of throwing) {
+    const path = join(inbox.fresh, name);
+    const record = JSON.parse(fs.readFileSync(path, "utf8"));
+    fs.writeFileSync(path, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+    snapshots.set(path, fs.readFileSync(path, "utf8"));
+  }
+  fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  const delivered = (await checkMessages("agent-a")).map((r) => r.body).sort();
+  expect(delivered).toEqual([bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort());
+  expect(stderr.mock.calls).toHaveLength(2);
+  for (const name of throwing) {
+    const path = join(inbox.fresh, name);
+    const named = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] promotion of ${name} failed:`));
+    expect(named).toHaveLength(1);
+    expect(fs.readFileSync(path, "utf8")).toBe(snapshots.get(path)!);
+  }
+
+  // Fault clears; the next check delivers both retained records.
+  fs.rmSync(join(root, ".relay-accept-locks"));
+  expect((await checkMessages("agent-a")).map((r) => r.body).sort()).toEqual([bodyOf.get(throwing[0]!)!, bodyOf.get(throwing[1]!)!].sort());
+});
+
+test("a check that returns nothing with only throwing sources runs no automatic GC", async () => {
+  const inbox = getInbox("agent-a");
+  const expired = new Date(Date.now() - 49 * 60 * 60 * 1000).toISOString();
+  const sources: string[] = [];
+  for (const body of ["retained-a", "retained-b"]) {
+    const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", body, { "agent-b": seed })), "agent-b").filePath;
+    const path = join(inbox.fresh, src.split("/").pop()!);
+    const record = JSON.parse(fs.readFileSync(path, "utf8"));
+    fs.writeFileSync(path, JSON.stringify({ ...record, timestamp: expired, receivedAt: expired, relayDelivery: { branchId: "branch-a", id: record.id } }));
+    sources.push(path);
+  }
+  const snapshots = sources.map((path) => fs.readFileSync(path, "utf8"));
+  fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  // Poll 1: both promotions throw and the check returns no message. GC would
+  // remove the old sources, so they must survive.
+  expect(await checkMessages("agent-a")).toEqual([]);
+  for (const [index, path] of sources.entries()) expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+
+  // Poll 2: a retryable dlq/ re-drive throws too, so both throw flags are set.
+  fs.mkdirSync(inbox.dlq, { recursive: true });
+  const dlqSource = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "retained-c", { "agent-b": seed })), "agent-b").filePath;
+  const dlqPath = join(inbox.dlq, dlqSource.split("/").pop()!);
+  fs.renameSync(dlqSource, dlqPath);
+  const dlqRecord = JSON.parse(fs.readFileSync(dlqPath, "utf8"));
+  fs.writeFileSync(dlqPath, JSON.stringify({ ...dlqRecord, timestamp: expired, receivedAt: expired, relayDelivery: { branchId: "branch-a", id: dlqRecord.id } }));
+  fs.writeFileSync(`${dlqPath}.reason`, "class: verify-unavailable\n");
+  const dlqSnapshot = fs.readFileSync(dlqPath, "utf8");
+  const reasonSnapshot = fs.readFileSync(`${dlqPath}.reason`, "utf8");
+
+  expect(await checkMessages("agent-a")).toEqual([]);
+  for (const [index, path] of sources.entries()) expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+  expect(fs.readFileSync(dlqPath, "utf8")).toBe(dlqSnapshot);
+  expect(fs.readFileSync(`${dlqPath}.reason`, "utf8")).toBe(reasonSnapshot);
+
+  // Recovery: every retained record is delivered and the sources are gone.
+  fs.rmSync(join(root, ".relay-accept-locks"));
+  expect((await checkMessages("agent-a")).map((r) => r.body).sort()).toEqual(["retained-a", "retained-b", "retained-c"]);
+  for (const path of sources) expect(fs.existsSync(path)).toBe(false);
+  expect(fs.existsSync(dlqPath)).toBe(false);
+  expect(fs.existsSync(`${dlqPath}.reason`)).toBe(false);
 });

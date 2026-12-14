@@ -1989,11 +1989,11 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
 }
 
 /**
- * Render a record file name for a single-line diagnostic: CR and LF become
- * their escape sequences.
+ * Render a diagnostic for stderr as one physical line: CR and LF become their
+ * escape sequences.
  */
-function escapeDiagnosticName(name: string): string {
-  return name.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+function escapeDiagnosticLine(text: string): string {
+  return text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
 }
 
 /**
@@ -2018,7 +2018,7 @@ async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailV
       result = await promote(agent, join(dlqDir, f), verify);
     } catch (err) {
       threw = true;
-      console.error(`[mail] re-drive of ${escapeDiagnosticName(f)} failed: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(escapeDiagnosticLine(`[mail] re-drive of ${f} failed: ${err instanceof Error ? err.message : String(err)}`));
       continue;
     }
     if (result.ok) promoted.push(result);
@@ -2291,7 +2291,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
       result = await promote(agent, join(inbox.fresh, f), verify);
     } catch (err) {
       freshThrew = true;
-      console.error(`[mail] promotion of ${escapeDiagnosticName(f)} failed: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(escapeDiagnosticLine(`[mail] promotion of ${f} failed: ${err instanceof Error ? err.message : String(err)}`));
       continue;
     }
     if (result.ok) messages.push(result.message);

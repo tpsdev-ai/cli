@@ -148,12 +148,12 @@ test("checkMessages reports both throwing retryable records and delivers them af
   }
 });
 
-test("a re-drive failure names a dlq file with a line break on one escaped line", async () => {
+test("a re-drive failure names a dlq file with a CR and an LF on one escaped line", async () => {
   verifierState.value.mockResolvedValue({ id: "agent-b", name: "agent-b", publicKey: pubkeyFromSeed(seed).toString("base64") });
   const inbox = getInbox("agent-a");
   const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "escaped-retry", { "agent-b": seed })), "agent-b").filePath;
   fs.mkdirSync(inbox.dlq, { recursive: true });
-  const target = join(inbox.dlq, "line\nbreak.json");
+  const target = join(inbox.dlq, "line\rbreak\nname.json");
   fs.renameSync(src, target);
   const record = JSON.parse(fs.readFileSync(target, "utf8"));
   fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
@@ -164,11 +164,37 @@ test("a re-drive failure names a dlq file with a line break on one escaped line"
   expect(await checkMessages("agent-a")).toEqual([]);
   expect(stderr.mock.calls).toHaveLength(1);
   const line = String(stderr.mock.calls[0]![0]);
-  expect(line).toContain("[mail] re-drive of line\\nbreak.json failed:");
+  expect(line).toContain("[mail] re-drive of line\\rbreak\\nname.json failed:");
   expect(line.includes("\n")).toBe(false);
   expect(line.includes("\r")).toBe(false);
   expect(fs.existsSync(target)).toBe(true);
   expect(fs.existsSync(`${target}.reason`)).toBe(true);
+});
+
+test("a re-drive failure escapes CR and LF in the error detail", async () => {
+  verifierState.value.mockResolvedValue({ id: "agent-b", name: "agent-b", publicKey: pubkeyFromSeed(seed).toString("base64") });
+  const detailRoot = join(root, "detail\rhere\nx");
+  fs.mkdirSync(detailRoot);
+  process.env.TPS_MAIL_DIR = detailRoot;
+  const inbox = getInbox("agent-a");
+  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "detail-retry", { "agent-b": seed })), "agent-b").filePath;
+  fs.mkdirSync(inbox.dlq, { recursive: true });
+  const target = join(inbox.dlq, "plain.json");
+  fs.renameSync(src, target);
+  const record = JSON.parse(fs.readFileSync(target, "utf8"));
+  fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+  fs.writeFileSync(`${target}.reason`, "class: verify-unavailable\n");
+  fs.writeFileSync(join(detailRoot, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  expect(await checkMessages("agent-a")).toEqual([]);
+  expect(stderr.mock.calls).toHaveLength(1);
+  const line = String(stderr.mock.calls[0]![0]);
+  expect(line).toContain("[mail] re-drive of plain.json failed:");
+  expect(line).toContain("detail\\rhere\\nx");
+  expect(line.includes("\n")).toBe(false);
+  expect(line.includes("\r")).toBe(false);
+  expect(fs.existsSync(target)).toBe(true);
 });
 
 test("redriveRetryable rejects an invalid agent id before touching dlq records", async () => {
