@@ -1121,7 +1121,6 @@ export class MailClient {
     try {
       mailboxLock = acquireMailLockSync(roots.mailbox, { timeoutMs: 0 });
       if (!mailboxLock) return;
-      // Skip publication if the source path is absent under the mailbox lock.
       if (lstatOrAbsent(srcPath) === null) return;
       let record: unknown;
       try { record = JSON.parse(readFileSync(srcPath, "utf-8")); } catch {}
