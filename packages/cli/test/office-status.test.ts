@@ -563,7 +563,7 @@ describe("cli#1153 — office status argument parsing", () => {
 describe("cli#1155 — office status validates the Agent list", () => {
   const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
 
-  test("an array keeps object entries whose optional string fields are absent, null or a string and whose status is absent, null or a string", async () => {
+  test("an array keeps object entries whose optional string fields (agentId, name, role, model, kind, workspace) are each absent, null or a string and whose status is absent, null or a string", async () => {
     const agents = [
       { id: "agent-valid", name: "Valid", role: "engineer", kind: "agent", status: "active" },
       { id: "agent-null", name: "Nullish", role: null, kind: null, status: "active" },
