@@ -1145,7 +1145,8 @@ export function findRelayedRecord(agent: string, delivery: { branchId: string; i
               const tmp = join(tmpDir, `${randomUUID()}.json`);
               writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: "utf-8", flag: "wx" });
               publishRelayedRecord(tmp, target);
-              if (dir === "dlq") syncMailFile(`${target}.reason`);
+              const reasonPath = `${target}.reason`;
+              if (dir === "dlq" && !(record.nackType === "permanent" && isConfirmedAbsent(reasonPath))) syncMailFile(reasonPath);
               syncMailDirectory(path);
             }
             return target;
@@ -1305,10 +1306,11 @@ function lstatTaken(path: string): boolean {
 /** Choose a name observed free of a record and its `.reason` sidecar. */
 function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: string): string {
   const taken = (name: string) => lstatTaken(join(dlqDir, name)) || lstatTaken(join(dlqDir, `${name}.reason`));
-  if (!taken(filename)) return filename;
+  // A retained name leaves room for `.reason` and the 45-byte promotion scratch suffix.
+  if (Buffer.byteLength(filename) <= 210 && !taken(filename)) return filename;
   let name: string;
   do {
-    name = `${sourceDir}-${randomUUID()}-${filename}`;
+    name = `${sourceDir}-${randomUUID()}.json`;
   } while (taken(name));
   return name;
 }
@@ -1323,7 +1325,8 @@ function placementPending(root: string, filename: string): boolean {
  * Move a record into dlq/ under a name with no record or `.reason` file. The
  * reason, when supplied, is written under the selected name first through a
  * file this call creates exclusively. A failed write or sync removes that file
- * best-effort; when removal also fails, the raised error names both failures.
+ * best-effort; a failed rename removes it when the destination is absent. When
+ * removal also fails, the raised error names both failures.
  * Entries present at selection under the mailbox lock are preserved.
  */
 function moveIntoDlq(
@@ -1363,7 +1366,21 @@ function moveIntoDlq(
       throw err;
     }
   }
-  renameSync(sourcePath, join(dlqDir, name));
+  try {
+    renameSync(sourcePath, join(dlqDir, name));
+  } catch (err) {
+    const destination = join(dlqDir, name);
+    if (cls !== undefined && isConfirmedAbsent(destination)) {
+      try {
+        rmSync(`${destination}.reason`, { force: true });
+      } catch (removeError) {
+        const renameMessage = err instanceof Error ? err.message : String(err);
+        const removeMessage = removeError instanceof Error ? removeError.message : String(removeError);
+        throw new Error(`record rename failed: ${renameMessage}; removing ${destination}.reason also failed: ${removeMessage}`);
+      }
+    }
+    throw err;
+  }
   return name;
 }
 

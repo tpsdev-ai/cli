@@ -1,0 +1,1 @@
+- **A `dlq/` move keeps an original basename only when it is at most 210 bytes and both the record and its `.reason` file are free.** Otherwise it uses a short `<source>-<uuid>.json` name. A failed record rename removes the reason file this move created, unless the destination exists.

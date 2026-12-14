@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { hasCommittedMessageId, mailboxReplayStore } from "@tpsdev-ai/agent";
 import { checkMessages, getInbox, nackMessage, promote, recoverPromoted, sendMessage, verifyMailAction } from "../src/utils/mail.js";
+import { deliverPendingMail } from "../src/utils/mail-relay.js";
 import { mailLockPath, processStartToken } from "../src/utils/mail-lock.js";
 import { buildSignedEnvelope, startStubFlair, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
 
@@ -469,4 +470,65 @@ test("a retryable re-rejection of a dlq/ record named through an equivalent path
   expect(records(box.dlq)).toEqual([file]);
   expect(readFileSync(reasonPath, "utf-8")).toContain("class: unverified");
   expect(readFileSync(reasonPath, "utf-8")).toContain("Reason: placement-copy-mismatch");
+});
+
+test("R1: a colliding 209-byte delivered record moves under a bounded name with its content intact", async () => {
+  const box = getInbox(TO);
+  const outbox = join(process.env.TPS_MAIL_DIR!, FROM, "outbox");
+  mkdirSync(outbox, { recursive: true });
+  const signed = signedRecord("long name body", "long-name-r1");
+  const sentAt = "2026-01-01T00:00:00.000Z";
+  const sourceName = `${"m".repeat(171)}.json`;
+  const original = JSON.stringify({ ...signed.record, sentAt }, null, 2);
+  writeFileSync(join(outbox, sourceName), original);
+
+  expect(deliverPendingMail(process.env.TPS_MAIL_DIR!)).toBe(1);
+  const delivered = `${sentAt.replace(/[:.]/g, "-")}-${FROM}-${sourceName}`;
+  expect(Buffer.byteLength(delivered)).toBe(209);
+  const source = join(box.fresh, delivered);
+  expect(existsSync(source)).toBe(true);
+  mkdirSync(box.dlq, { recursive: true });
+  writeFileSync(join(box.dlq, delivered), JSON.stringify(signedRecord("occupant", "occupant-r1").record, null, 2));
+
+  expect((await verifyMailAction(TO, "id-long-name-r1"))?.id).toBe("id-long-name-r1");
+  expect(nackMessage(TO, "id-long-name-r1", "permanent failure", "permanent")).not.toBeNull();
+
+  expect(existsSync(source)).toBe(false);
+  const moved = records(box.dlq).filter((name) => name !== delivered);
+  expect(moved).toHaveLength(1);
+  expect(JSON.parse(readFileSync(join(box.dlq, moved[0]!), "utf-8"))).toEqual({
+    ...JSON.parse(original),
+    nackedAt: expect.any(String),
+    nackReason: "permanent failure",
+    nackType: "permanent",
+  });
+  expect(readFileSync(join(box.dlq, delivered), "utf-8")).toContain("occupant");
+});
+
+test("R2: a failed record rename removes this call's reason, and a retry leaves one pair", async () => {
+  const box = getInbox(TO);
+  const file = "rename-fault.json";
+  const source = join(box.fresh, file);
+  mkdirSync(box.fresh, { recursive: true });
+  const original = JSON.stringify({ id: "rename-fault", from: FROM, to: TO, body: "not a signed envelope", timestamp: new Date().toISOString(), read: false }, null, 2);
+  writeFileSync(source, original);
+
+  const realRename = fs.renameSync;
+  const fault = spyOn(fs, "renameSync").mockImplementation(((...args: Parameters<typeof fs.renameSync>) => {
+    if (String(args[0]) === source) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return realRename(...args);
+  }) as typeof fs.renameSync);
+  let failed: Awaited<ReturnType<typeof promote>>;
+  try { failed = await promote(TO, source); } finally { fault.mockRestore(); }
+
+  expect(failed.ok).toBe(false);
+  expect(existsSync(source)).toBe(true);
+  expect(readFileSync(source, "utf-8")).toBe(original);
+  expect(records(box.dlq)).toEqual([]);
+  expect(readdirSync(box.dlq).filter((name) => name.endsWith(".reason"))).toEqual([]);
+
+  const retried = await promote(TO, source);
+  expect(retried.ok).toBe(false);
+  expect(records(box.dlq)).toEqual([file]);
+  expect(readdirSync(box.dlq).filter((name) => name.endsWith(".reason"))).toEqual([`${file}.reason`]);
 });
