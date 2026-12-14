@@ -76,33 +76,14 @@ test("checkMessages returns the promotions before and after a throwing one and d
   expect(fs.existsSync(victimPath)).toBe(false);
 });
 
-test("a promotion failure names a file with a CR and an LF on one escaped line", async () => {
-  const inbox = getInbox("agent-a");
-  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "escaped", { "agent-b": seed })), "agent-b").filePath;
-  const record = JSON.parse(fs.readFileSync(src, "utf8"));
-  const target = join(inbox.fresh, "line\rbreak\nname.json");
-  fs.renameSync(src, target);
-  fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
-  fs.writeFileSync(join(root, ".relay-accept-locks"), "not a directory");
-  const stderr = spyOn(console, "error").mockImplementation(() => {});
-
-  expect(await checkMessages("agent-a")).toEqual([]);
-  expect(stderr.mock.calls).toHaveLength(1);
-  const line = String(stderr.mock.calls[0]![0]);
-  expect(line).toContain("[mail] promotion of line\\rbreak\\nname.json failed:");
-  expect(line.includes("\r")).toBe(false);
-  expect(line.includes("\n")).toBe(false);
-  expect(fs.existsSync(target)).toBe(true);
-});
-
-test("a promotion failure escapes CR and LF in the error detail", async () => {
-  const detailRoot = join(root, "detail\rhere\nx");
+test("a promotion failure escapes every CR and LF in the file name and the error detail", async () => {
+  const detailRoot = join(root, "detail\r1\nx\rd2\ny");
   fs.mkdirSync(detailRoot);
   process.env.TPS_MAIL_DIR = detailRoot;
   const inbox = getInbox("agent-a");
-  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "detail", { "agent-b": seed })), "agent-b").filePath;
+  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "escaped", { "agent-b": seed })), "agent-b").filePath;
   const record = JSON.parse(fs.readFileSync(src, "utf8"));
-  const target = join(inbox.fresh, "plain.json");
+  const target = join(inbox.fresh, "a\rb\nc\rd\ne.json");
   fs.renameSync(src, target);
   fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
   fs.writeFileSync(join(detailRoot, ".relay-accept-locks"), "not a directory");
@@ -110,23 +91,52 @@ test("a promotion failure escapes CR and LF in the error detail", async () => {
 
   expect(await checkMessages("agent-a")).toEqual([]);
   expect(stderr.mock.calls).toHaveLength(1);
+  expect(stderr.mock.calls[0]).toHaveLength(1);
   const line = String(stderr.mock.calls[0]![0]);
-  expect(line).toContain("[mail] promotion of plain.json failed:");
-  expect(line).toContain("detail\\rhere\\nx");
+  expect(line).toContain("[mail] promotion of a\\rb\\nc\\rd\\ne.json failed:");
+  expect(line).toContain("detail\\r1\\nx\\rd2\\ny");
   expect(line.includes("\r")).toBe(false);
   expect(line.includes("\n")).toBe(false);
+  expect(line.split("\\r").length - 1).toBe(4);
+  expect(line.split("\\n").length - 1).toBe(4);
+  expect(fs.existsSync(target)).toBe(true);
+});
+
+test("a promotion failure escapes every CR and LF in the error detail", async () => {
+  const detailRoot = join(root, "d\r1\nx\rd2\ny");
+  fs.mkdirSync(detailRoot);
+  process.env.TPS_MAIL_DIR = detailRoot;
+  const inbox = getInbox("agent-a");
+  const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", "detail", { "agent-b": seed })), "agent-b").filePath;
+  const record = JSON.parse(fs.readFileSync(src, "utf8"));
+  const target = join(inbox.fresh, "plain\r1\nx\rd2\ne.json");
+  fs.renameSync(src, target);
+  fs.writeFileSync(target, JSON.stringify({ ...record, relayDelivery: { branchId: "branch-a", id: record.id } }));
+  fs.writeFileSync(join(detailRoot, ".relay-accept-locks"), "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  expect(await checkMessages("agent-a")).toEqual([]);
+  expect(stderr.mock.calls).toHaveLength(1);
+  expect(stderr.mock.calls[0]).toHaveLength(1);
+  const line = String(stderr.mock.calls[0]![0]);
+  expect(line).toContain("[mail] promotion of plain\\r1\\nx\\rd2\\ne.json failed:");
+  expect(line).toContain("d\\r1\\nx\\rd2\\ny");
+  expect(line.includes("\r")).toBe(false);
+  expect(line.includes("\n")).toBe(false);
+  expect(line.split("\\r").length - 1).toBe(4);
+  expect(line.split("\\n").length - 1).toBe(4);
   expect(fs.existsSync(target)).toBe(true);
 });
 
 test("one check reports each of two throwing fresh records and delivers both after recovery", async () => {
   const inbox = getInbox("agent-a");
   const bodyOf = new Map<string, string>();
-  for (const body of ["first", "second", "third", "fourth"]) {
+  for (const body of ["first", "second", "third", "fourth", "fifth"]) {
     const src = sendMessage("agent-a", JSON.stringify(buildSignedEnvelope("agent-b", "agent-a", body, { "agent-b": seed })), "agent-b").filePath;
     bodyOf.set(src.split("/").pop()!, body);
   }
   const order = fs.readdirSync(inbox.fresh, { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith(".json")).map((e) => e.name);
-  expect(order).toHaveLength(4);
+  expect(order).toHaveLength(5);
   const throwing = [order[1]!, order[3]!];
   const snapshots = new Map<string, string>();
   for (const name of throwing) {
@@ -139,12 +149,13 @@ test("one check reports each of two throwing fresh records and delivers both aft
   const stderr = spyOn(console, "error").mockImplementation(() => {});
 
   const delivered = (await checkMessages("agent-a")).map((r) => r.body).sort();
-  expect(delivered).toEqual([bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!].sort());
+  expect(delivered).toEqual([bodyOf.get(order[0]!)!, bodyOf.get(order[2]!)!, bodyOf.get(order[4]!)!].sort());
   expect(stderr.mock.calls).toHaveLength(2);
   for (const name of throwing) {
     const path = join(inbox.fresh, name);
     const named = stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] promotion of ${name} failed:`));
     expect(named).toHaveLength(1);
+    expect(String(named[0]![0])).toContain("ENOTDIR");
     expect(fs.readFileSync(path, "utf8")).toBe(snapshots.get(path)!);
   }
 
@@ -172,6 +183,11 @@ test("a check that returns nothing with only throwing sources runs no automatic 
   // remove the old sources, so they must survive.
   expect(await checkMessages("agent-a")).toEqual([]);
   for (const [index, path] of sources.entries()) expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+  for (const path of sources) {
+    const name = path.split("/").pop()!;
+    expect(stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] promotion of ${name} failed:`))).toHaveLength(1);
+  }
+  stderr.mockClear();
 
   // Poll 2: a retryable dlq/ re-drive throws too, so both throw flags are set.
   fs.mkdirSync(inbox.dlq, { recursive: true });
@@ -186,6 +202,11 @@ test("a check that returns nothing with only throwing sources runs no automatic 
 
   expect(await checkMessages("agent-a")).toEqual([]);
   for (const [index, path] of sources.entries()) expect(fs.readFileSync(path, "utf8")).toBe(snapshots[index]!);
+  for (const path of sources) {
+    const name = path.split("/").pop()!;
+    expect(stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] promotion of ${name} failed:`))).toHaveLength(1);
+  }
+  expect(stderr.mock.calls.filter(([line]) => String(line).includes(`[mail] re-drive of ${dlqPath.split("/").pop()!} failed:`))).toHaveLength(1);
   expect(fs.readFileSync(dlqPath, "utf8")).toBe(dlqSnapshot);
   expect(fs.readFileSync(`${dlqPath}.reason`, "utf8")).toBe(reasonSnapshot);
 
