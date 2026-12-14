@@ -673,3 +673,75 @@ describe("cli#624 — office status reads the task loop cursor in either format"
     expect(output.join("\n")).not.toContain("cursor:");
   });
 });
+
+/**
+ * tpsdev-ai/flair#3390 — a row whose Presence activity is a fresh `waiting` is
+ * a waiting row: it is listed first, marked with a magenta `◆`, and shows its
+ * current task (or `waiting` when it has none). `--json` is unchanged.
+ */
+describe("tpsdev-ai/flair#3390 — office board waiting rows", () => {
+  const MARKS = "●◐○·?◆";
+  const dataRows = (out: string) =>
+    out.split("\n").filter((line) => line.length > 1 && MARKS.includes(line[0] ?? "") && line[1] === " ");
+  const names = (out: string) => dataRows(out).map((line) => line.slice(2, 14).trim());
+  const row = (out: string, name: string) => dataRows(out).find((line) => line.includes(` ${name} `)) ?? "";
+  const jsonAgents = () =>
+    (JSON.parse(output.filter((l) => !l.startsWith("[ERR] ")).join("\n")) as { agents: Array<Record<string, any>> }).agents;
+
+  const AGENTS_ABCD = [
+    { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+    { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
+    { id: "agent-c", name: "Agent C", role: "engineer", status: "active" },
+    { id: "agent-d", name: "Agent D", role: "engineer", status: "active" },
+  ];
+  // A is active and coding, B is fresh waiting with a task, C is idle, and D's
+  // activity is stale with lastActivity "waiting" while its heartbeat is live.
+  const waitingRoute = presenceRoute([
+    beat("agent-a", 0.5, { activity: "coding" }),
+    beat("agent-b", 0.5, { activity: "waiting", currentTask: "approve the deploy" }),
+    beat("agent-c", 5),
+    beat("agent-d", 0.5, { activity: "waiting", activityUpdatedAt: Date.now() - 20 * 60_000 }),
+  ]);
+
+  test("a fresh waiting row is listed first, marked ◆, and shows its task; the other rows keep their order", async () => {
+    const out = await status(waitingRoute, { agents: AGENTS_ABCD });
+    expect(names(out)).toEqual(["Agent B", "Agent A", "Agent C", "Agent D"]);
+    expect(row(out, "Agent B")).toContain("◆");
+    expect(row(out, "Agent B")).toContain("approve the deploy");
+  });
+
+  test("with --no-color a waiting row's ◆ is printed plain and its line carries no ESC byte", async () => {
+    const out = await status(waitingRoute, { agents: AGENTS_ABCD, noColor: true });
+    expect(row(out, "Agent B")).toContain("◆");
+    expect(row(out, "Agent B")).not.toContain("\x1b");
+  });
+
+  test("with colour, a waiting row's mark and task are magenta", async () => {
+    const out = await status(waitingRoute, { agents: AGENTS_ABCD, noColor: false });
+    const line = out.split("\n").find((l) => l.includes("Agent B")) ?? "";
+    expect(line.startsWith("\x1b[35m◆\x1b[0m")).toBe(true);
+    expect(line).toContain("\x1b[35mapprove the deploy\x1b[0m");
+  });
+
+  test("a waiting row with no current task shows waiting", async () => {
+    const agents = [{ id: "agent-b", name: "Agent B", role: "engineer", status: "active" }];
+    const out = await status(presenceRoute([beat("agent-b", 0.5, { activity: "waiting" })]), { agents });
+    expect(row(out, "Agent B")).toContain("◆");
+    expect(row(out, "Agent B")).toContain("waiting");
+  });
+
+  test("a stale record whose last activity is waiting is not a waiting row: it keeps its place, has no ◆ and shows was: waiting", async () => {
+    const out = await status(waitingRoute, { agents: AGENTS_ABCD });
+    expect(names(out)).toEqual(["Agent B", "Agent A", "Agent C", "Agent D"]);
+    expect(row(out, "Agent D")).not.toContain("◆");
+    expect(row(out, "Agent D")).toContain("was: waiting");
+  });
+
+  test("--json keeps the Agent list order and fields when a waiting row is present", async () => {
+    await status(waitingRoute, { agents: AGENTS_ABCD, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a", "agent-b", "agent-c", "agent-d"]);
+    const b = jsonAgents().find((a) => a.id === "agent-b")!;
+    expect(b.presence.activity).toBe("waiting");
+    expect(b.doing).toBe("approve the deploy");
+  });
+});

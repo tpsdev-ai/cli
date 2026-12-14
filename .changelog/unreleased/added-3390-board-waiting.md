@@ -1,0 +1,1 @@
+- **`tps office status` marks waiting agents.** A row whose Presence activity is a fresh `waiting` is listed first, marked `◆` in magenta, and shows its current task (or `waiting` when none) in the same colour; every other row keeps its order and rendering. Refs tpsdev-ai/flair#3390.

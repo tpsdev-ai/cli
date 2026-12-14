@@ -64,6 +64,7 @@ const bold   = (t: string, nc: boolean) => esc(1,  t, nc);
 const green  = (t: string, nc: boolean) => esc(32, t, nc);
 const yellow = (t: string, nc: boolean) => esc(33, t, nc);
 const cyan   = (t: string, nc: boolean) => esc(36, t, nc);
+const magenta = (t: string, nc: boolean) => esc(35, t, nc);
 const dim    = (t: string, nc: boolean) => esc(2,  t, nc);
 
 /**
@@ -77,6 +78,16 @@ function presenceDot(status: PresenceRecord["presenceStatus"], nc: boolean): str
     case "idle": return yellow("◐", nc);
     case "offline": return dim("○", nc);
   }
+}
+
+/** A waiting row's mark: a filled diamond, magenta so it differs from every status mark. */
+function waitingMark(nc: boolean): string {
+  return magenta("◆", nc);
+}
+
+/** The record when Flair marks its activity fresh and the activity is "waiting", else null. */
+function waitingRecord(rec: PresenceRecord | undefined): PresenceRecord | null {
+  return rec !== undefined && rec.activityFresh === true && rec.activity === "waiting" ? rec : null;
 }
 
 /**
@@ -283,16 +294,31 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
     console.log(`${dim("?", nc)} ${dim("Agent list unavailable", nc)}`);
   }
 
-  for (const ag of rows) {
+  // Waiting rows first; every other row keeps its current relative order (a stable partition, not a sort).
+  const tableRows = [
+    ...rows.filter((ag) => waitingRecord(presenceByAgent.get(ag.id ?? ag.agentId ?? "?")) !== null),
+    ...rows.filter((ag) => waitingRecord(presenceByAgent.get(ag.id ?? ag.agentId ?? "?")) === null),
+  ];
+
+  for (const ag of tableRows) {
     const id   = ag.id ?? ag.agentId ?? "?";
     const name = visibleControls(ag.name ?? id).padEnd(12);
     const role = visibleControls(ag.role ?? "?").padEnd(26);
     const rec  = presenceByAgent.get(id);
+    const waitRec = waitingRecord(rec);
     const runtime = visibleControls(rec?.runtime ?? "—").padEnd(18);
     const lastSeen = visibleControls(lastSeenText(id));
-    const doing = visibleControls(doingText(id) ?? "—");
-    const dot  = state === "unavailable" ? dim("?", nc) : rec ? presenceDot(rec.presenceStatus, nc) : dim("·", nc);
-    const doingColored = state !== "unavailable" && rec?.currentTask ? cyan(doing, nc) : dim(doing, nc);
+    const doing = waitRec ? visibleControls(waitRec.currentTask ?? "waiting") : visibleControls(doingText(id) ?? "—");
+    let dot: string;
+    if (state === "unavailable") dot = dim("?", nc);
+    else if (waitRec) dot = waitingMark(nc);
+    else if (rec) dot = presenceDot(rec.presenceStatus, nc);
+    else dot = dim("·", nc);
+    let doingColored: string;
+    if (state === "unavailable") doingColored = dim(doing, nc);
+    else if (waitRec) doingColored = magenta(doing, nc);
+    else if (rec?.currentTask) doingColored = cyan(doing, nc);
+    else doingColored = dim(doing, nc);
 
     console.log(`${dot} ${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
 
