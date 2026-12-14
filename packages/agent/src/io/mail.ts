@@ -216,9 +216,11 @@ function sameDirectory(a: string, b: string): boolean {
 }
 
 /**
- * Publish a record into `dlqDir`. The reason file is created with an exclusive
- * open and the record is hard-linked in, so neither replaces an existing file.
- * The record's own name is tried first, then fresh names. When the link or the
+ * Publish a record into `dlqDir`. When the source directory and `dlqDir` are
+ * different directories, the reason file is created with an exclusive open and
+ * the record is hard-linked in, so neither replaces an existing file. The
+ * record's own name is tried first, and a fresh name when that name or its
+ * reason name is taken; a collision at the link step throws. When the link or the
  * source unlink fails, removal of what this call created is attempted; cleanup
  * is best effort and may leave an entry behind. When the source directory and
  * `dlqDir` are one directory, the record stays in place.

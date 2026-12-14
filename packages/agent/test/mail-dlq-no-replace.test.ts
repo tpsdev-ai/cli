@@ -1,8 +1,9 @@
 /**
  * These cases configure the CLI and MailClient with one mailbox, and use local
  * files, a loopback Flair stub and the platform process-token reader; they need
- * no external service. When a collision is handled successfully the incoming
- * record is published under a distinct name and both records survive.
+ * no external service. When a collision on the record's name is handled
+ * successfully, the incoming record is published under a distinct name and both
+ * records survive.
  */
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as ed from "@noble/ed25519";
