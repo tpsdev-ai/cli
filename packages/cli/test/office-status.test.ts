@@ -563,17 +563,22 @@ describe("cli#1153 — office status argument parsing", () => {
 describe("cli#1155 — office status validates the Agent list", () => {
   const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
 
-  test("an array keeps object entries whose optional string fields (agentId, name, role, model, kind, workspace) are each absent, null or a string and whose status is absent, null or a string", async () => {
+  test("an array keeps object entries whose id is a non-empty string without \"/\", refusing an empty id or one with \"/\", and whose optional string fields (agentId, name, role, model, kind, workspace) are each absent, null or a string and whose status is absent, null or a string", async () => {
     const agents = [
       { id: "agent-valid", name: "Valid", role: "engineer", kind: "agent", status: "active" },
       { id: "agent-null", name: "Nullish", role: null, kind: null, status: "active" },
       "agent-string",
+      null,
       { name: "NoId", role: "engineer" },
+      { id: "", name: "Empty" },
+      { id: "agent/one", name: "Slash" },
       { id: "agent-held", name: "Held", role: "engineer", status: 7 },
       { id: "agent-agentid", name: "BadAgentId", agentId: 7 },
       { id: "agent-model", name: "BadModel", model: 7 },
       { id: "agent-kind", name: "BadKind", kind: 7 },
       { id: "agent-workspace", name: "BadWorkspace", workspace: 7 },
+      { id: "agent-badname", name: 7 },
+      { id: "agent-badrole", name: "BadRole", role: 7 },
     ];
     const dataRows = (out: string) => out.split("\n").filter((line) => /^[●◐○·?] /.test(line));
     const names = (out: string) => dataRows(out).map((line) => line.slice(2, 14).trim());
@@ -589,6 +594,13 @@ describe("cli#1155 — office status validates the Agent list", () => {
 
     const everyJson = JSON.parse(await status(presenceRoute([]), { agents, json: true, all: true }));
     expect(everyJson.agents.map((agent: { id: string }) => agent.id)).toEqual(["agent-valid", "agent-null"]);
+
+    const liveNull = liveJson.agents.find((agent: { id: string }) => agent.id === "agent-null") as Record<string, unknown>;
+    expect("role" in liveNull).toBe(false);
+    expect("kind" in liveNull).toBe(false);
+    const everyNull = everyJson.agents.find((agent: { id: string }) => agent.id === "agent-null") as Record<string, unknown>;
+    expect("role" in everyNull).toBe(false);
+    expect("kind" in everyNull).toBe(false);
   });
 
   test("a non-array Agent body renders the Agent list as unavailable", async () => {
