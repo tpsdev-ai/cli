@@ -92,6 +92,7 @@ test("a promotion failure escapes every CR and LF in the file name and the error
   expect(await checkMessages("agent-a")).toEqual([]);
   expect(stderr.mock.calls).toHaveLength(1);
   expect(stderr.mock.calls[0]).toHaveLength(1);
+  expect(typeof stderr.mock.calls[0]![0]).toBe("string");
   const line = String(stderr.mock.calls[0]![0]);
   expect(line).toContain("[mail] promotion of a\\rb\\nc\\rd\\ne.json failed:");
   expect(line).toContain("detail\\r1\\nx\\rd2\\ny");
@@ -118,6 +119,7 @@ test("a promotion failure escapes every CR and LF in the error detail", async ()
   expect(await checkMessages("agent-a")).toEqual([]);
   expect(stderr.mock.calls).toHaveLength(1);
   expect(stderr.mock.calls[0]).toHaveLength(1);
+  expect(typeof stderr.mock.calls[0]![0]).toBe("string");
   const line = String(stderr.mock.calls[0]![0]);
   expect(line).toContain("[mail] promotion of plain\\r1\\nx\\rd2\\ne.json failed:");
   expect(line).toContain("d\\r1\\nx\\rd2\\ny");
