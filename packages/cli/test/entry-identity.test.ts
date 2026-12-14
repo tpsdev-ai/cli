@@ -18,15 +18,9 @@ interface RunResult {
 }
 
 /**
- * Run a command and settle on the CHILD's `exit` event, never on its output
- * pipes closing. A process the child leaves behind (detached, but still
- * holding the inherited stdout/stderr descriptors) keeps `close` from ever
- * firing, so a call that waits for that event cannot settle. `exit` fires
- * when the direct child ends; output is drained for a bounded window after
- * that, then the call returns.
- *
- * The timeout sends SIGKILL, so a child that ignores SIGTERM cannot hold the
- * call either.
+ * Settles on the direct child's exit: after exit, finishes when output closes
+ * or the drain deadline expires. A descendant can delay output closure while
+ * it holds inherited descriptors. The timeout sends SIGKILL and fails the call.
  */
 function run(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<RunResult> {
   return new Promise((resolveRun, reject) => {
@@ -40,13 +34,17 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<R
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const settle = (result: RunResult) => {
-      if (settled) return;
+    const cleanup = () => {
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (drainTimer) clearTimeout(drainTimer);
       child.stdout.destroy();
       child.stderr.destroy();
+    };
+
+    const settle = (result: RunResult) => {
+      if (settled) return;
+      cleanup();
       resolveRun(result);
     };
 
@@ -58,14 +56,13 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<R
     timeoutTimer = setTimeout(() => {
       if (settled) return;
       child.kill("SIGKILL");
-      settled = true;
+      cleanup();
       reject(new Error(`command did not exit within ${CLI_TIMEOUT_MS}ms: ${command} ${args.join(" ")}`));
     }, CLI_TIMEOUT_MS);
 
     child.on("error", (error) => {
       if (settled) return;
-      settled = true;
-      if (timeoutTimer) clearTimeout(timeoutTimer);
+      cleanup();
       reject(error);
     });
 
@@ -95,7 +92,7 @@ describe("CLI identity boundary", () => {
         expect(result.status).toBe(1);
         expect(result.stderr).toContain(`no ${label}`);
       } finally { rmSync(home, { recursive: true, force: true }); }
-    });
+    }, CLI_TIMEOUT_MS + 5_000);
   }
   for (const route of [['tui'], ['office', 'health', '--once']]) {
     for (const flags of [[], ['--agent', 'explicit-agent'], ['--id', 'explicit-id']]) {
@@ -116,7 +113,7 @@ describe("CLI identity boundary", () => {
           expect(result.status).toBe(0);
           expect(result.stdout.trim()).toBe(flags[1] ?? "configured-agent");
         } finally { rmSync(home, { recursive: true, force: true }); }
-      });
+      }, CLI_TIMEOUT_MS + 5_000);
     }
   }
 });
