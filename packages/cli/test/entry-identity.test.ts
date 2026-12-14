@@ -76,6 +76,8 @@ function run(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<R
       sawExit = true;
       exitStatus = status;
       exitSignal = signal;
+      // The child has exited: the drain window, not the execution timeout, bounds output collection now.
+      if (timeoutTimer) clearTimeout(timeoutTimer);
       drainTimer = setTimeout(() => settle({ status, signal, stdout, stderr }), EXIT_DRAIN_MS);
     });
   });
