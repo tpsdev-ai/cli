@@ -1,0 +1,1 @@
+- **`tps office status` reads its status dot and RUNTIME column from Flair Presence.** The default board hides an Agent record whose `status` is present and not `"active"`, and a record whose kind is `"human"`; `--all` shows every row. An unfamiliar activity label no longer invalidates an otherwise valid Presence read.

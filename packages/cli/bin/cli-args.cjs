@@ -13,6 +13,7 @@ const cliFlagDefinitions = /** @type {const} */ ({
   workspace: { type: "string" },
   dryRun: { type: "boolean", default: false },
   json: { type: "boolean", default: false },
+  all: { type: "boolean", default: false },
   config: { type: "string" },
   deep: { type: "boolean", default: false },
   summary: { type: "string" },

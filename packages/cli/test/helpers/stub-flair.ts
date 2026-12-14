@@ -313,6 +313,8 @@ export interface PresenceRow {
   activityUpdatedAt?: number | null;
   /** The current task the agent last asserted. */
   currentTask?: string | null;
+  /** The runtime the agent's Agent record names. */
+  runtime?: string | null;
 }
 
 /** Flair's default presence thresholds (resources/Presence.ts idleThresholdMs / offlineThresholdMs). */
@@ -336,7 +338,7 @@ export const PRESENCE_OFFLINE_THRESHOLD_MS = 600_000;
  *
  * It is a model of that code, not Flair itself; the real resource is not
  * exercised here. Agent metadata and the version stamps are not modelled:
- * `displayName` is the id, `role` is "agent", and `runtime`, `flairVersion` and
+ * `displayName` is the id, `role` is "agent", and `flairVersion` and
  * `harperVersion` are null.
  */
 export function presenceRecords(rows: ReadonlyArray<PresenceRow>, now = Date.now()): Record<string, unknown>[] {
@@ -355,7 +357,7 @@ export function presenceRecords(rows: ReadonlyArray<PresenceRow>, now = Date.now
       id: row.agentId,
       displayName: row.agentId,
       role: "agent",
-      runtime: null,
+      runtime: row.runtime ?? null,
       activity: activityFresh ? rawActivity : "idle",
       lastActivity: rawActivity,
       activityUpdatedAt: freshnessAt,

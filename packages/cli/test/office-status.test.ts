@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createPatchShared } from "./helpers/patch-shared.js";
 import { runOfficeStatus } from "../src/commands/office-status.js";
 import {
@@ -17,6 +17,7 @@ import {
   type PresenceRow,
   presenceRecords,
   presenceRoute,
+  stubFlairHandler,
   writeKeyFile,
   type StubFlair,
 } from "./helpers/stub-flair.js";
@@ -29,7 +30,7 @@ const OTHER_SEED = Buffer.alloc(32, 0x72);
 
 const AGENTS = [
   { id: "agent-a", name: "Agent A", role: "engineer", model: "vendor/model-a", status: "active" },
-  { id: "agent-b", name: "Agent B", role: "implementer", status: "idle" },
+  { id: "agent-b", name: "Agent B", role: "implementer", status: "active" },
 ];
 
 /** A stored Presence row: `id`'s last heartbeat `minutesAgo` minutes ago, asserting `coding`. */
@@ -78,6 +79,35 @@ function baseOpts() {
   return { flairUrl: stub.url, agentId: "viewer-a", keyPath, noColor: true };
 }
 
+const VIEWER = "viewer-a";
+const AGENT_LIST = [
+  { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+  { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
+];
+
+/**
+ * Run office status against a viewer whose Presence read is answered by
+ * `answer`; return the output. `afterAgentRead` runs once the Agent list has
+ * been answered, before the Presence read.
+ */
+async function status(
+  answer: FlairRoutes,
+  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
+): Promise<string> {
+  stub.stop();
+  output.length = 0;
+  const key = writeKeyFile(root, VIEWER, SEED);
+  stub = installStubFlairFetch({ [VIEWER]: SEED }, (req, url, caller) => {
+    if (url.pathname === "/Agent/") {
+      opts.afterAgentRead?.(key);
+      return Response.json(opts.agents ?? AGENT_LIST);
+    }
+    return url.pathname === "/Presence" ? answer(req, url, caller) : undefined;
+  });
+  await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: opts.noColor ?? true, json: opts.json, all: opts.all });
+  return output.join("\n");
+}
+
 describe("tps office status", () => {
   test("renders agent table from Flair", async () => {
     await runOfficeStatus(baseOpts());
@@ -124,31 +154,6 @@ describe("tps office status", () => {
  * fixtures name no production agent.
  */
 describe("cli#622 — office status reads the Presence roster", () => {
-  const VIEWER = "viewer-a";
-  const AGENT_LIST = [
-    { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
-    { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
-  ];
-
-  /**
-   * Run office status against a viewer whose Presence read is answered by
-   * `answer`; return the output. `afterAgentRead` runs once the Agent list has
-   * been answered, before the Presence read.
-   */
-  async function status(answer: FlairRoutes, opts: { json?: boolean; afterAgentRead?: (keyPath: string) => void } = {}): Promise<string> {
-    stub.stop();
-    output.length = 0;
-    const key = writeKeyFile(root, VIEWER, SEED);
-    stub = installStubFlairFetch({ [VIEWER]: SEED }, (req, url, caller) => {
-      if (url.pathname === "/Agent/") {
-        opts.afterAgentRead?.(key);
-        return Response.json(AGENT_LIST);
-      }
-      return url.pathname === "/Presence" ? answer(req, url, caller) : undefined;
-    });
-    await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: true, json: opts.json });
-    return output.join("\n");
-  }
   const row = (out: string, name: string) => out.split("\n").find((line) => line.includes(` ${name} `)) ?? "";
   const jsonAgents = () =>
     (JSON.parse(output.filter((l) => !l.startsWith("[ERR] ")).join("\n")) as { agents: Array<Record<string, any>> }).agents;
@@ -226,6 +231,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
   test("a Presence read signed with a key Flair does not hold for the viewer gets Flair's 401, is reported, and the columns read unavailable", async () => {
     const out = await status(presenceRoute([beat("agent-a", 0.5)]), { afterAgentRead: (key) => writeFileSync(key, OTHER_SEED) });
     expect(out).toContain(`Cannot read Presence from ${stub.url} (HTTP 401); presence is unavailable.`);
+    expect(row(out, "Agent A").split(" ")[0]).toBe("?");
     expect(row(out, "Agent A")).toContain("unavailable");
     expect(row(out, "Agent B")).toContain("unavailable");
     expect(out).not.toContain("no presence on this instance");
@@ -234,6 +240,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
   test("a Presence read the command cannot sign is not sent, is reported, and the columns read unavailable", async () => {
     const out = await status(presenceRoute([beat("agent-a", 0.5)]), { afterAgentRead: (key) => rmSync(key) });
     expect(out).toContain(`Cannot read Presence from ${stub.url} (not signed (no request sent)); presence is unavailable.`);
+    expect(row(out, "Agent A").split(" ")[0]).toBe("?");
     expect(row(out, "Agent A")).toContain("unavailable");
     expect(row(out, "Agent B")).toContain("unavailable");
     expect(out).not.toContain("no presence on this instance");
@@ -245,6 +252,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
     });
     expect(out).toContain(`Cannot read Presence from ${stub.url} (request failed (ECONNREFUSED)); presence is unavailable.`);
     expect(out).not.toContain("message-text-not-printed");
+    expect(row(out, "Agent A").split(" ")[0]).toBe("?");
     expect(row(out, "Agent A")).toContain("unavailable");
   });
 
@@ -261,6 +269,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
   ])("a malformed response (%s) is reported, and the columns read unavailable", async (_label, answer, note) => {
     const out = await status(answer);
     expect(out).toContain(`Cannot read Presence from ${stub.url} (malformed response (${note})); presence is unavailable.`);
+    expect(row(out, "Agent A").split(" ")[0]).toBe("?");
     expect(row(out, "Agent A")).toContain("unavailable");
     expect(row(out, "Agent B")).toContain("unavailable");
     expect(out).not.toContain("a stale task");
@@ -272,7 +281,7 @@ describe("cli#622 — office status reads the Presence roster", () => {
     const agents = jsonAgents();
     expect(agents.map((a) => a.presenceState)).toEqual(["ok", "ok"]);
     expect(Object.keys(agents[0]!.presence).sort()).toEqual(
-      ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus"],
+      ["activity", "activityFresh", "currentTask", "id", "lastActivity", "lastHeartbeatAt", "presenceStatus", "runtime"],
     );
     expect(agents[0]!.presence.presenceStatus).toBe("idle");
     expect(agents[0]!.lastSeen).toBe("idle (5m ago)");
@@ -281,6 +290,203 @@ describe("cli#622 — office status reads the Presence roster", () => {
     expect(agents[1]!.lastSeen).toBe("no presence on this instance");
     expect(agents[1]!.doing).toBeNull();
   });
+});
+
+/**
+ * cli#1153 — the board's columns come from the Presence roster and its own
+ * rows: the dot from Flair's derived status, RUNTIME from Presence.runtime, and
+ * a record hidden unless --all is given when its status is present and not
+ * "active" or its kind is "human".
+ */
+describe("cli#1153 — office board columns", () => {
+  const row = (out: string, name: string) => out.split("\n").find((line) => line.includes(` ${name} `)) ?? "";
+  const jsonAgents = () =>
+    (JSON.parse(output.filter((l) => !l.startsWith("[ERR] ")).join("\n")) as { agents: Array<Record<string, any>> }).agents;
+  /** The RUNTIME cell: 2 columns of dot + name (12) and role (26), each padded and followed by a space. */
+  const runtimeCell = (line: string) => line.slice(42, 60).trim();
+
+  test("a roster with an unknown activity and an unknown last activity renders every row and serves both values", async () => {
+    const out = await status(presenceRoute([
+      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
+    ]));
+    expect(out).not.toContain("Cannot read Presence");
+    expect(row(out, "Agent A")).toContain("waiting");
+    expect(row(out, "Agent B")).toContain("was: standup");
+  });
+
+  test("the dot shows each Presence-derived status and a distinct mark for no presence, not Agent.status", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
+      { id: "agent-c", name: "Agent C", role: "engineer", status: "active" },
+      { id: "agent-d", name: "Agent D", role: "engineer", status: "active" },
+    ];
+    const out = await status(presenceRoute([
+      beat("agent-a", 0.5),
+      beat("agent-b", 5),
+      beat("agent-c", 3 * 1440),
+    ]), { agents });
+    const dots = ["Agent A", "Agent B", "Agent C", "Agent D"].map((name) => row(out, name).split(" ")[0]);
+    expect(dots).toEqual(["●", "◐", "○", "·"]);
+    expect(new Set(dots).size).toBe(4);
+  });
+
+  test("with colour on, the offline dot is dim", async () => {
+    const agents = [{ id: "agent-c", name: "Agent C", role: "engineer", status: "active" }];
+    const out = await status(presenceRoute([beat("agent-c", 3 * 1440)]), { agents, noColor: false });
+    const line = out.split("\n").find((l) => l.includes("Agent C")) ?? "";
+    expect(line.startsWith("\x1b[2m○\x1b[0m")).toBe(true);
+  });
+
+  test("the RUNTIME cell shows a runtime string, and — for an explicit null and for a record with no runtime field", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-b", name: "Agent B", role: "reviewer", status: "active" },
+      { id: "agent-c", name: "Agent C", role: "reviewer", status: "active" },
+    ];
+    // agent-a's record carries `runtime: "openclaw"`, agent-b's an explicit
+    // `runtime: null`, and agent-c's record has no `runtime` property at all.
+    const withoutRuntimeField = presenceRecords([beat("agent-c", 0.5)]).map(
+      ({ runtime: _runtime, ...rest }) => rest,
+    );
+    const answer: FlairRoutes = (req, url) =>
+      req.method === "GET" && url.pathname === "/Presence"
+        ? Response.json([
+            ...presenceRecords([beat("agent-a", 0.5, { runtime: "openclaw" })]),
+            ...presenceRecords([beat("agent-b", 0.5)]),
+            ...withoutRuntimeField,
+          ])
+        : undefined;
+    const out = await status(answer, { agents });
+    expect(out).not.toContain("Cannot read Presence");
+    expect(out).toContain("RUNTIME");
+    expect(out).not.toContain("MODEL");
+    expect(runtimeCell(row(out, "Agent A"))).toBe("openclaw");
+    expect(runtimeCell(row(out, "Agent B"))).toBe("—");
+    expect(runtimeCell(row(out, "Agent C"))).toBe("—");
+
+    await status(answer, { agents, json: true });
+    const presence = (id: string) => jsonAgents().find((a) => a.id === id)!.presence;
+    expect(presence("agent-a").runtime).toBe("openclaw");
+    expect(presence("agent-b").runtime).toBeNull();
+    expect(presence("agent-c").runtime).toBeNull();
+  });
+
+  test("a record whose status is \"offline\" or null is hidden by default and shown with --all", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "offline" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: null },
+    ];
+    const live = await status(presenceRoute([]), { agents });
+    expect(live).not.toContain("Agent A");
+    expect(live).not.toContain("Agent B");
+    const every = await status(presenceRoute([]), { agents, all: true });
+    expect(every).toContain("Agent A");
+    expect(every).toContain("Agent B");
+
+    await status(presenceRoute([]), { agents, json: true });
+    expect(jsonAgents()).toEqual([]);
+    await status(presenceRoute([]), { agents, all: true, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a", "agent-b"]);
+  });
+
+  test("a record whose status is absent or \"active\" is shown by default", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
+    ];
+    const live = await status(presenceRoute([]), { agents });
+    expect(live).toContain("Agent A");
+    expect(live).toContain("Agent B");
+    await status(presenceRoute([]), { agents, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a", "agent-b"]);
+  });
+
+  test("all four records — status absent, \"active\", \"offline\" and null — are shown with --all", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer" },
+      { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
+      { id: "agent-c", name: "Agent C", role: "engineer", status: "offline" },
+      { id: "agent-d", name: "Agent D", role: "engineer", status: null },
+    ];
+    await status(presenceRoute([]), { agents, all: true, json: true });
+    expect(jsonAgents().map((a) => a.id)).toEqual(["agent-a", "agent-b", "agent-c", "agent-d"]);
+  });
+
+  test("a human record is hidden by default and shown with --all", async () => {
+    const agents = [
+      { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
+      { id: "agent-c", name: "Agent C", role: "coordinator", kind: "human", status: "active" },
+    ];
+    const live = await status(presenceRoute([]), { agents });
+    expect(live).toContain("Agent A");
+    expect(live).not.toContain("Agent C");
+    const every = await status(presenceRoute([]), { agents, all: true });
+    expect(every).toContain("Agent C");
+  });
+});
+
+/**
+ * cli#1153 — the CLI's own argument parsing forwards `--all` to the board. The
+ * built CLI runs as a child process against a real HTTP stub of Flair, with an
+ * isolated HOME holding the viewer key.
+ */
+describe("cli#1153 — office status argument parsing", () => {
+  const TPS_BIN = resolve(import.meta.dir, "../dist/bin/tps.js");
+  const PARSED_AGENTS = [
+    { id: "agent-a", name: "agent-a", role: "engineer", status: "active" },
+    { id: "agent-b", name: "agent-b", role: "engineer", status: "deactivated" },
+  ];
+
+  test("office status lists only the active record and office status --all lists both", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cli1153-args-"));
+    writeKeyFile(join(home, ".tps", "identity"), "viewer-a", SEED);
+    const server = Bun.serve({
+      port: 0,
+      fetch: stubFlairHandler({ [VIEWER]: SEED }, (req, url) => {
+        if (req.method !== "GET") return undefined;
+        if (url.pathname === "/Agent/") return Response.json(PARSED_AGENTS);
+        if (url.pathname === "/Presence") return Response.json([]);
+        return undefined;
+      }),
+    });
+    // The stub server answers on this process's event loop, so the child must
+    // be awaited asynchronously: a blocking spawn would stall the responses.
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn(["bun", TPS_BIN, ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HOME: home,
+          TPS_AGENT_ID: "viewer-a",
+          TPS_REPO: "",
+          FLAIR_URL: `http://127.0.0.1:${server.port}`,
+        },
+      });
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, status: exitCode };
+    };
+    try {
+      const live = await run(["office", "status"]);
+      expect(live.status).toBe(0);
+      expect(live.stdout).toContain("agent-a");
+      expect(live.stdout).not.toContain("agent-b");
+
+      const every = await run(["office", "status", "--all"]);
+      expect(every.status).toBe(0);
+      expect(every.stdout).toContain("agent-a");
+      expect(every.stdout).toContain("agent-b");
+    } finally {
+      server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
 
 /**
