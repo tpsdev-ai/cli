@@ -1,1 +1,1 @@
-- **`tps office status` reads its status dot and RUNTIME column from Flair Presence.** Deactivated agents and human records are hidden unless `--all` is given, and an activity value this build does not know is shown as served instead of emptying the board.
+- **`tps office status` reads its status dot and RUNTIME column from Flair Presence.** The default board hides an Agent record whose `status` is present and not `"active"`, and a record whose kind is `"human"`; `--all` shows every row. An unfamiliar activity label no longer invalidates an otherwise valid Presence read.

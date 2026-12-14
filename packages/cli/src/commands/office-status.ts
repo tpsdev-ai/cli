@@ -47,7 +47,7 @@ export interface OfficeStatusOpts {
   ghAgent?: string;
   json?: boolean;
   noColor?: boolean;
-  /** Show deactivated and human Agent records too. */
+  /** Show every Agent record, including deactivated and human ones. */
   all?: boolean;
 }
 
@@ -61,7 +61,11 @@ const yellow = (t: string, nc: boolean) => esc(33, t, nc);
 const cyan   = (t: string, nc: boolean) => esc(36, t, nc);
 const dim    = (t: string, nc: boolean) => esc(2,  t, nc);
 
-/** The mark for a Presence-derived status: one glyph and colour each. */
+/**
+ * The mark for a Presence-derived status: active is a filled circle, idle a
+ * half circle, offline a hollow circle. Styling is optional — offline is dim,
+ * and with no colour each glyph is returned plain.
+ */
 function presenceDot(status: PresenceRecord["presenceStatus"], nc: boolean): string {
   switch (status) {
     case "active": return green("●", nc);
@@ -180,9 +184,12 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   for (const rec of read.status === "ok" ? read.agents : []) presenceByAgent.set(rec.id, rec);
   const state = presenceState(read);
 
-  // The board lists live agents: a deactivated Agent record and a human
-  // record are hidden unless --all is given.
-  const rows = opts.all ? agents : agents.filter((ag) => ag.status !== "deactivated" && ag.kind !== "human");
+  // Flair's lifecycle predicate: a record is deactivated when its `status` is
+  // present and is not exactly "active" (an explicit null counts as
+  // deactivated; an absent status is active). The board hides a deactivated
+  // record and a human record unless --all is given.
+  const isDeactivated = (ag: FlairAgent): boolean => ag.status !== undefined && ag.status !== "active";
+  const rows = opts.all ? agents : agents.filter((ag) => !isDeactivated(ag) && ag.kind !== "human");
 
   const lastSeenText = (id: string): string => {
     if (state === "unavailable") return "unavailable";

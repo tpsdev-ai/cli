@@ -31,15 +31,18 @@
  *     class of the error a failed signer or a rejected request raised. The
  *     reason never includes the response body or an error message.
  *
- * Validation covers every field the reader returns, and is all or nothing. The
- * whole read is `unavailable` when one record has such a field missing or
- * invalid (a status outside Flair's vocabulary, a heartbeat time that is not a
- * finite number, or a current task other than null or the output of slicing a
- * non-empty trimmed string to 200 characters), or when two records share an
+ * Validation covers every field the reader returns, and is all or nothing. A
+ * record needs `id`, `presenceStatus`, `lastHeartbeatAt`, `activity`,
+ * `lastActivity`, `activityFresh` and `currentTask` (null, or a non-empty
+ * trimmed string of at most 200 characters); `runtime` is optional and an
+ * absent one reads as null. The whole read is `unavailable` when one record
+ * has such a field missing or invalid (a status outside Flair's vocabulary, a
+ * heartbeat time that is not a finite number), or when two records share an
  * id. Activity and last activity are any string: a value this build does not
  * know is served unchanged, so one row from a newer Flair does not empty the
- * roster. Cross-field checks reject: stale task/activity (a stale record
- * with a current task or non-`idle` activity), fresh activity equality (fresh
+ * roster, subject to the cross-field checks below. Cross-field checks reject:
+ * stale task/activity (a stale record with a current task or non-`idle`
+ * activity), fresh activity equality (fresh
  * activity differing from lastActivity), and offline freshness (an offline
  * record with fresh activity). Other combinations are not checked, including
  * status versus a future heartbeat.
