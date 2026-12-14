@@ -1,7 +1,6 @@
 - **MailClient publishes a rejected record into `dlq/` without replacing an entry there.**
-  A record that must move gets a name with no record or `.reason` file: the
-  reason is created exclusively, the record linked in, and the source removed
-  only after both succeed; a failed mailbox-lock acquisition leaves the source
-  in place. When the source directory and `dlq/` are one directory, the record
-  keeps its name and its reason file; when a later step fails, removing the
-  reason this call created is attempted, best-effort.
+  The reason file is created with an exclusive open and the record is
+  hard-linked in, so neither replaces an existing file; a failed mailbox-lock
+  acquisition leaves the source in place. When the source directory and `dlq/`
+  are one directory, the record stays in place. When the link or the source
+  unlink fails, removal of what this call created is attempted, best effort.

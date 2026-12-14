@@ -208,10 +208,7 @@ function rejectSidecarText(cls: MailboxRejectClass, reason: string): string {
 
 const DLQ_NAME_ATTEMPTS = 8;
 
-/**
- * Whether two directory paths name one directory (same device and inode).
- * A failed stat is not evidence they differ: it propagates.
- */
+/** Whether two directory paths name one directory. */
 function sameDirectory(a: string, b: string): boolean {
   const left = statSync(a, { bigint: true });
   const right = statSync(b, { bigint: true });
@@ -219,14 +216,12 @@ function sameDirectory(a: string, b: string): boolean {
 }
 
 /**
- * Publish a record into `dlqDir` under a name for which neither the record nor
- * its `.reason` file exists. The reason is created exclusively first, the
- * record is linked in, and the source is unlinked only after both succeed.
- * An existing entry causes an attempt to choose another name; after a link
- * collision removal of the reason this call created is attempted, best-effort,
- * and the error is rethrown. When the source directory and `dlqDir` are one
- * directory (same device and inode), the record keeps its name and an existing
- * reason file is left in place. Returns the chosen name.
+ * Publish a record into `dlqDir`. The reason file is created with an exclusive
+ * open and the record is hard-linked in, so neither replaces an existing file.
+ * The record's own name is tried first, then fresh names. When the link or the
+ * source unlink fails, removal of what this call created is attempted; cleanup
+ * is best effort and may leave an entry behind. When the source directory and
+ * `dlqDir` are one directory, the record stays in place.
  */
 function publishToDlq(
   sourcePath: string,
@@ -277,16 +272,16 @@ function publishToDlq(
     try {
       unlinkSync(sourcePath);
     } catch (err) {
-      // The link succeeded but the source could not be unlinked. Withdraw the
-      // entry this call just published, leaving the source for a later pass; a
-      // retry publishes one entry.
+      // The link succeeded but the source could not be unlinked. Attempt to
+      // withdraw the published entry. Cleanup is best effort and may leave an
+      // entry behind.
       try { unlinkSync(recordPath); } catch { /* best effort */ }
       try { unlinkSync(reasonPath); } catch { /* best effort */ }
       throw err;
     }
     return name;
   }
-  throw new Error(`no free dlq name for ${filename}`);
+  throw new Error(`could not reserve a dlq name for ${filename}`);
 }
 
 function sameFileIdentity(a: string, b: string): boolean {
@@ -1126,7 +1121,7 @@ export class MailClient {
     try {
       mailboxLock = acquireMailLockSync(roots.mailbox, { timeoutMs: 0 });
       if (!mailboxLock) return;
-      // Existence check under the mailbox lock: a record already moved is not dead-lettered again.
+      // Skip publication if the source path is absent under the mailbox lock.
       if (lstatOrAbsent(srcPath) === null) return;
       let record: unknown;
       try { record = JSON.parse(readFileSync(srcPath, "utf-8")); } catch {}
