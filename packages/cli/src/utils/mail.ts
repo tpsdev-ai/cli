@@ -1145,7 +1145,8 @@ export function findRelayedRecord(agent: string, delivery: { branchId: string; i
               const tmp = join(tmpDir, `${randomUUID()}.json`);
               writeFileSync(tmp, JSON.stringify(record, null, 2), { encoding: "utf-8", flag: "wx" });
               publishRelayedRecord(tmp, target);
-              if (dir === "dlq") syncMailFile(`${target}.reason`);
+              const reasonPath = `${target}.reason`;
+              if (dir === "dlq" && !(record.nackType === "permanent" && isConfirmedAbsent(reasonPath))) syncMailFile(reasonPath);
               syncMailDirectory(path);
             }
             return target;
@@ -1283,12 +1284,104 @@ const REASON_CLASS_RE = /^class:\s*(\S+)/m;
  * Write the dlq sidecar. First line is `class: <class>` so a retry pass can
  * find retryable (`verify-unavailable`) entries without re-verifying.
  */
+function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
+  return `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`;
+}
+
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  writeFileSync(
-    join(dlqDir, `${filename}.reason`),
-    `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`,
-    "utf-8",
-  );
+  writeFileSync(join(dlqDir, `${filename}.reason`), reasonSidecarText(cls, reason), "utf-8");
+}
+
+/** True when anything, including a dangling symlink, occupies `path`. */
+function lstatTaken(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw err;
+  }
+}
+
+/** Choose a name observed free of a record and its `.reason` sidecar. */
+function collisionFreeDlqName(dlqDir: string, sourceDir: string, filename: string): string {
+  const taken = (name: string) => lstatTaken(join(dlqDir, name)) || lstatTaken(join(dlqDir, `${name}.reason`));
+  // A retained name leaves room for `.reason` and the 45-byte promotion scratch suffix.
+  if (Buffer.byteLength(filename) <= 210 && !taken(filename)) return filename;
+  let name: string;
+  do {
+    name = `${sourceDir}-${randomUUID()}.json`;
+  } while (taken(name));
+  return name;
+}
+
+/** True while this record has a live placement intent, or its history cannot be read. */
+function placementPending(root: string, filename: string): boolean {
+  try { return mailboxReplayStore(root).hasPendingFile(filename); }
+  catch { return true; }
+}
+
+/**
+ * Move a record into dlq/ under a name with no record or `.reason` file. The
+ * reason, when supplied, is written under the selected name first through a
+ * file this call creates exclusively. A failed write or sync removes that file
+ * best-effort. After a failed rename, cleanup of the reason this call created
+ * is best-effort.
+ * Entries present at selection under the mailbox lock are preserved.
+ */
+function moveIntoDlq(
+  sourcePath: string,
+  dlqDir: string,
+  cls?: PromoteRejectClass,
+  reason?: string,
+  options: { syncReason?: boolean; keepSourceOnCollision?: boolean } = {},
+): string | null {
+  const sourceDir = basename(dirname(sourcePath));
+  const filename = basename(sourcePath);
+  const name = collisionFreeDlqName(dlqDir, sourceDir, filename);
+  if (options.keepSourceOnCollision && name !== filename) return null;
+  if (cls !== undefined) {
+    const sidecar = join(dlqDir, `${name}.reason`);
+    let fd: number;
+    try {
+      fd = openSync(sidecar, "wx");
+    } catch (err) {
+      // The exclusive open created nothing: EEXIST, EACCES and every other
+      // failure here leave every existing file untouched.
+      throw err;
+    }
+    try {
+      writeFileSync(fd, reasonSidecarText(cls, reason ?? ""), "utf-8");
+      if (options.syncReason) fsyncSync(fd);
+      closeSync(fd);
+    } catch (err) {
+      try { closeSync(fd); } catch { /* already closed or unusable */ }
+      try {
+        rmSync(sidecar, { force: true });
+      } catch (removeError) {
+        const writeMessage = err instanceof Error ? err.message : String(err);
+        const removeMessage = removeError instanceof Error ? removeError.message : String(removeError);
+        throw new Error(`reason sidecar creation failed: ${writeMessage}; removing ${sidecar} also failed: ${removeMessage}`);
+      }
+      throw err;
+    }
+  }
+  try {
+    renameSync(sourcePath, join(dlqDir, name));
+  } catch (err) {
+    const destination = join(dlqDir, name);
+    if (cls !== undefined && isConfirmedAbsent(destination)) {
+      try {
+        rmSync(`${destination}.reason`, { force: true });
+      } catch (removeError) {
+        const renameMessage = err instanceof Error ? err.message : String(err);
+        const removeMessage = removeError instanceof Error ? removeError.message : String(removeError);
+        throw new Error(`record rename failed: ${renameMessage}; removing ${destination}.reason also failed: ${removeMessage}`);
+      }
+    }
+    throw err;
+  }
+  return name;
 }
 
 /** Read the class + reason from a dlq sidecar, if present. */
@@ -1345,22 +1438,24 @@ export function deadLetterUndelivered(
   return join(inbox.dlq, filename);
 }
 
-/**
- * Dead-letter a record to dlq/ with a `.reason` sidecar. Works from new/, tmp/
- * or dlq/ (re-rejection updates the sidecar in place). Derives the sibling
- * directories from the record's own path, so promotion is correct for ANY mail
- * root (the plugin passes its own configured mailDir, not TPS_MAIL_DIR).
- */
+/** Reject a record into dlq/. */
 function rejectToDlq(
-  dirs: { fresh: string; tmp: string; cur: string; dlq: string },
+  dirs: { root: string; fresh: string; tmp: string; cur: string; dlq: string },
   filename: string,
   sourcePath: string,
   cls: PromoteRejectClass,
   reason: string,
   heldRelayStripe = false,
+  mailboxLockHeld = false,
 ): void {
+  let mailboxLock: MailLock | null = null;
   let relayLock: MailLock | null = null;
   try {
+    if (!heldRelayStripe && !mailboxLockHeld) {
+      // Selection and the move run under the mailbox lock, as promotion's do.
+      mailboxLock = acquireMailLockSync(dirs.root, { timeoutMs: 0 });
+      if (!mailboxLock) return;
+    }
     if (!heldRelayStripe) {
       let record: unknown;
       try { record = readMessageFile(sourcePath); } catch {}
@@ -1368,12 +1463,17 @@ function rejectToDlq(
       if (!relayLock) return;
     }
     mkdirSync(dirs.dlq, { recursive: true });
-    const target = join(dirs.dlq, filename);
-    if (sourcePath !== target && existsSync(sourcePath)) renameSync(sourcePath, target);
-    writeReasonSidecar(dirs.dlq, filename, cls, reason);
+    if (!existsSync(sourcePath)) return;
+    if (sameDirectory(dirname(sourcePath), dirs.dlq)) {
+      writeReasonSidecar(dirs.dlq, filename, cls, reason);
+      return;
+    }
+    moveIntoDlq(sourcePath, dirs.dlq, cls, reason, {
+      keepSourceOnCollision: RETRYABLE_REJECT_CLASSES.has(cls) && placementPending(dirs.root, filename),
+    });
   } catch (err: any) {
     console.error(`[mail] failed to dead-letter ${filename}: ${err?.message ?? err}`);
-  } finally { relayLock?.release(); }
+  } finally { relayLock?.release(); mailboxLock?.release(); }
 }
 
 export function mailRootForRecordPath(filePath: string): string {
@@ -1736,10 +1836,12 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       const rejectMismatch = (): PromoteReject => {
         if (!replay.ownsPendingPlacement(envelope.messageId, filename)) return refuseCollision();
         mkdirSync(dirs.dlq, { recursive: true });
-        writeReasonSidecar(dirs.dlq, filename, "unverified", "placement-copy-mismatch");
-        syncMailFile(join(dirs.dlq, `${filename}.reason`));
-        const target = join(dirs.dlq, filename);
-        if (filePath !== target) renameSync(filePath, target);
+        if (sameDirectory(dirname(filePath), dirs.dlq)) {
+          writeReasonSidecar(dirs.dlq, filename, "unverified", "placement-copy-mismatch");
+          syncMailFile(join(dirs.dlq, `${filename}.reason`));
+        } else {
+          moveIntoDlq(filePath, dirs.dlq, "unverified", "placement-copy-mismatch", { syncReason: true });
+        }
         rmSync(curPath, { force: true });
         if (!isConfirmedAbsent(curPath)) throw new Error("placement copy removal unavailable");
         replay.finishPlacement(envelope.messageId, filename);
@@ -1872,7 +1974,8 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
     // cleanup; cannot undo the promotion above).
     try {
       const staleReason = join(dirs.dlq, `${filename}.reason`);
-      if (existsSync(staleReason)) rmSync(staleReason, { force: true });
+      if (sameDirectory(dirname(filePath), dirs.dlq) && existsSync(staleReason))
+        rmSync(staleReason, { force: true });
     } catch {
       // best effort
     }
@@ -2051,7 +2154,7 @@ export async function recoverPromoted(
         const refusal = placementRefusal(mailboxReplayStore(dirs.root), filename, undefined);
         if (refusal !== null) return { ok: false, class: "busy", reason: `${refusal}; not presented` };
         try { readMessageFile(curPath); } catch (freshError: any) {
-          if (freshError?.code !== "ENOENT") rejectToDlq(dirs, filename, curPath, "unverified", reason);
+          if (freshError?.code !== "ENOENT") rejectToDlq(dirs, filename, curPath, "unverified", reason, false, true);
         }
       } finally { lock.release(); }
     }
@@ -2075,7 +2178,7 @@ export async function recoverPromoted(
       if (refusal !== null) return { ok: false, class: "busy", reason: `${refusal}; not presented` };
       try {
         if (JSON.stringify(readMessageFile(curPath)) === JSON.stringify(msg))
-          rejectToDlq(dirs, filename, curPath, decision.class, decision.reason);
+          rejectToDlq(dirs, filename, curPath, decision.class, decision.reason, false, true);
       } catch (err: any) { if (err?.code !== "ENOENT") throw err; }
     } finally { lock.release(); }
     return { ok: false, class: decision.class, reason: decision.reason };
@@ -2351,8 +2454,9 @@ export function nackMessage(agent: string, id: string, reason: string, type: "tr
     return msg;
   }, { mailboxRoot: mailboxRoot(agent), reserveRelayMove: type === "permanent", withholdPlacement: true, afterWrite: () => {
     if (type === "permanent") {
-      const target = join(getInbox(agent).dlq, path.split("/").pop()!);
-      renameSync(path, target);
+      const dlq = getInbox(agent).dlq;
+      mkdirSync(dlq, { recursive: true });
+      if (!sameDirectory(dirname(path), dlq)) moveIntoDlq(path, dlq);
     }
   } });
   // cli#617 slice (b): as ackMessageAtPath, under the nack's own lock.
