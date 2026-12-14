@@ -47,7 +47,12 @@ export interface OfficeStatusOpts {
   ghAgent?: string;
   json?: boolean;
   noColor?: boolean;
-  /** Show every Agent record, including deactivated and human ones. */
+  /**
+   * Show every Agent record. Without it the board hides a record whose
+   * `status` is present and not "active" (an explicit null counts as
+   * deactivated; an absent status is active) and a record whose kind is
+   * "human".
+   */
   all?: boolean;
 }
 
