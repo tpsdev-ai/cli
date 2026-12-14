@@ -111,7 +111,7 @@ tps office revoke <name>            # Drop a paired branch from the registry
 **Common to both:**
 - `list`: List entries from `~/.tps/branch-office/` (one row per known branch alias, with sandbox-presence flag). Output is local registry state, not live connection health — use `status` for that.
 - `status` (no agent): Show the Flair office board. The status dot and the RUNTIME column come from Presence, and the rows are the Flair Agent list. `--all` shows every Agent record; without it the board hides a deactivated record (status present and not `"active"`) and a human record. `--no-color` turns off ANSI colour and `--json` prints the board as JSON.
-- `status <agent>`: Show live connection state (Docker container status for sandboxes, or relay heartbeat + reconnect-count + message counters from `~/.tps/connections/<agent>.json` for remote relays).
+- `status <agent>`: Show the Docker container state and the local relay PID state; in text output it also shows the outbox counts and, when available, supervision information.
 
 ### `tps branch` (branch side)
 

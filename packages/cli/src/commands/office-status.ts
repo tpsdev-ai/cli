@@ -166,19 +166,28 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   function a(method: string, path: string) { return makeAuth(viewerId, kp, method, path); }
 
   // Fetch agents. The body is the Agent list the board renders: keep only
-  // object entries with a string `id`. A body that is not an array leaves the
-  // board with no Agent list, which it shows as unavailable.
+  // object entries whose `id` is a non-empty string without "/" (it names the
+  // cursor file), whose `status` is absent, null or a string (null counts as
+  // deactivated), and whose other fields are absent or strings. A body that is
+  // not an array leaves the board with no Agent list: the table says "Agent
+  // list unavailable" and the JSON adds `agentListUnavailable: true`.
   let agents: FlairAgent[] = [];
   let agentListUnavailable = false;
+  const stringOrAbsent = (value: unknown) => value === undefined || typeof value === "string";
   try {
     const auth = a("GET", "/Agent/");
     const res = await fetch(`${flairUrl}/Agent/`, auth ? { headers: { Authorization: auth } } : {});
     if (res.ok) {
       const body = await res.json();
       if (Array.isArray(body)) {
-        agents = body.filter((entry): entry is FlairAgent =>
-          typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string"
-        );
+        agents = body.filter((entry): entry is FlairAgent => {
+          if (typeof entry !== "object" || entry === null) return false;
+          const record = entry as Record<string, unknown>;
+          if (typeof record.id !== "string" || record.id.length === 0 || record.id.includes("/")) return false;
+          if (record.status !== undefined && record.status !== null && typeof record.status !== "string") return false;
+          return ["agentId", "name", "role", "model", "kind", "workspace"]
+            .every((field) => stringOrAbsent(record[field]));
+        });
       } else {
         agentListUnavailable = true;
       }
@@ -244,7 +253,10 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
         git: gitBranchStatus(ag.workspace),
       };
     });
-    console.log(JSON.stringify({ agents: out, openPrs }, null, 2));
+    const payload = agentListUnavailable
+      ? { agents: out, openPrs, agentListUnavailable: true }
+      : { agents: out, openPrs };
+    console.log(JSON.stringify(payload, null, 2));
     return;
   }
 

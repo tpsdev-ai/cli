@@ -529,6 +529,11 @@ describe("cli#1153 — office status argument parsing", () => {
       const plain = await run(["office", "status", "--no-color"]);
       expect(plain.status).toBe(0);
       expect(plain.stdout).not.toContain("\x1b");
+      expect(plain.stdout).toContain("agent-a");
+
+      const repeated = await run(["office", "status", "--no-color", "--no-color"]);
+      expect(repeated.status).toBe(0);
+      expect(repeated.stdout).not.toContain("\x1b");
     } finally {
       server.stop(true);
       rmSync(home, { recursive: true, force: true });
@@ -538,8 +543,10 @@ describe("cli#1153 — office status argument parsing", () => {
 
 /**
  * cli#1155 — the board validates the Agent list before it renders rows: an
- * array keeps only object entries with a string `id`, and a body that is not
- * an array renders the Agent list as unavailable.
+ * array keeps only object entries whose `id` is a non-empty string without
+ * "/", whose `status` is a string or null, and whose other fields are absent
+ * or strings. A body that is not an array renders the Agent list as unavailable
+ * in the table and adds `agentListUnavailable: true` to the JSON.
  */
 describe("cli#1155 — office status validates the Agent list", () => {
   const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
@@ -554,10 +561,37 @@ describe("cli#1155 — office status validates the Agent list", () => {
     expect(questionRows(out)).toEqual([]);
   });
 
+  test("an entry with a non-string field, an empty id or an id containing / is dropped and the valid record renders", async () => {
+    const out = await status(presenceRoute([]), {
+      agents: [
+        { id: "agent-a", name: 7 },
+        { id: "", name: "Empty" },
+        { id: "agent/one", name: "Slash" },
+        { id: "agent-c", role: 7 },
+        { id: "agent-d", name: "Agent D", role: "engineer", status: "active" },
+      ],
+    });
+    expect(out).toContain("Agent D");
+    expect(out.match(/Agent D/g)?.length).toBe(1);
+    expect(out).not.toContain("Empty");
+    expect(out).not.toContain("Slash");
+    expect(questionRows(out)).toEqual([]);
+  });
+
   test("a non-array Agent body renders the Agent list as unavailable", async () => {
     const out = await status(presenceRoute([]), { agents: { agents: [] } });
     expect(out).toContain("Agent list unavailable");
     expect(questionRows(out)).toHaveLength(1);
+  });
+
+  test("a non-array Agent body and a valid empty list give different JSON, and only the first carries agentListUnavailable", async () => {
+    const unavailable = JSON.parse(await status(presenceRoute([]), { agents: { agents: [] }, json: true }));
+    const empty = JSON.parse(await status(presenceRoute([]), { agents: [], json: true }));
+    expect(unavailable.agents).toEqual([]);
+    expect(empty.agents).toEqual([]);
+    expect(unavailable.agentListUnavailable).toBe(true);
+    expect("agentListUnavailable" in empty).toBe(false);
+    expect(unavailable).not.toEqual(empty);
   });
 });
 
