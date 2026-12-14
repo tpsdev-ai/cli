@@ -543,8 +543,9 @@ describe("reporting failures", () => {
     const c = new MailClient(mailDir, failingEvents(), AGENT, verifier());
     writeFileSync(fresh("m1.json"), "{}");
     const realLink = fs.linkSync;
+    const dlqPrefix = join(realpathSync(root), "dlq") + "/";
     const linkFault = spyOn(fs, "linkSync").mockImplementation((((from, to) => {
-      if (to.startsWith(join(root, "dlq") + "/")) throw new Error("dlq link failed");
+      if (String(to).startsWith(dlqPrefix)) throw new Error("dlq link failed");
       return realLink(from, to);
     }) as typeof fs.linkSync));
     const error = spyOn(console, "error").mockImplementation(() => { throw new Error("error log failed"); });

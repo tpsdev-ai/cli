@@ -1,17 +1,17 @@
 /**
- * MailClient publishes rejected records into the same `dlq/` the CLI uses.
- * A record already there, or a same-named one with its reason, is never
- * replaced: the incoming record is published under another name and both
- * survive. Each case uses real files in one isolated mail root, with the real
- * CLI mail code and the real MailClient.
+ * These cases configure the CLI and MailClient with one mailbox, and use local
+ * files, a loopback Flair stub and the platform process-token reader; they need
+ * no external service. When a collision is handled successfully the incoming
+ * record is published under a distinct name and both records survive.
  */
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as ed from "@noble/ed25519";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import * as fs from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { MailClient } from "../src/io/mail.js";
-import { mailboxReplayStore } from "../src/lib/mailbox-policy.js";
+import { hasCommittedMessageId, mailboxReplayStore } from "../src/lib/mailbox-policy.js";
 import { mailLockPath, processStartToken } from "../src/lib/mail-lock.js";
 import type { FlairClient } from "../src/lib/signEnvelope.js";
 import { checkMessages, getInbox, sendMessage } from "../../cli/src/utils/mail.js";
@@ -103,9 +103,10 @@ test("(a) deadLetter publishes beside a retryable CLI dlq entry and the CLI stil
 
   const delivered = (await checkMessages(TO)).filter((message) => message.body === "original during outage");
   expect(delivered).toHaveLength(1);
+  expect(hasCommittedMessageId(box.root, "original-a")).toBe(true);
 }, 30_000);
 
-test("(b) quarantinePending publishes beside a same-named pending record", async () => {
+test("(b) quarantinePending publishes an incoming pending record beside a same-named record", async () => {
   const file = await cliOutageRecord("original during outage", "original-b");
   const box = getInbox(TO);
   const originalRecord = readFileSync(join(box.dlq, file), "utf-8");
@@ -128,9 +129,11 @@ test("(b) quarantinePending publishes beside a same-named pending record", async
   expect(readFileSync(join(box.dlq, `${moved!}.reason`), "utf-8")).toContain("pending-record-invalid");
   expect(existsSync(join(box.cur, file))).toBe(false);
   expect(mailboxReplayStore(box.root).placementState(file)).toBeNull();
+  await checkMessages(TO);
+  expect(hasCommittedMessageId(box.root, "original-b")).toBe(true);
 }, 30_000);
 
-test("(c) deadLetter moves nothing while another process holds the mailbox lock", async () => {
+test("(c) deadLetter moves nothing while a simulated foreign owner holds the mailbox lock", async () => {
   const box = getInbox(TO);
   const mailbox = realpathSync(join(mailDir, TO));
   const envelope = buildSignedEnvelope(UNKNOWN, TO, "blocked", { [UNKNOWN]: UNKNOWN_SEED }, { messageId: "blocked-c" });
@@ -151,4 +154,110 @@ test("(c) deadLetter moves nothing while another process holds the mailbox lock"
   expect(await client.deliverNext()).toEqual({ status: "idle" });
   expect(dlqJson(box.dlq)).toEqual([]);
   expect(existsSync(join(box.fresh, "m1.json"))).toBe(true);
+}, 30_000);
+
+/** Write a record from an unknown sender into `new/`; it fails verification. */
+function plantUnknown(file: string, messageId: string): string {
+  const box = getInbox(TO);
+  const envelope = buildSignedEnvelope(UNKNOWN, TO, "reject", { [UNKNOWN]: UNKNOWN_SEED }, { messageId });
+  const bytes = JSON.stringify({ from: UNKNOWN, body: JSON.stringify(envelope) });
+  writeFileSync(join(box.fresh, file), bytes);
+  return bytes;
+}
+
+test("(d) new/ aliased to dlq/ keeps the dlq entry and its reason", async () => {
+  const box = getInbox(TO);
+  rmSync(box.fresh, { recursive: true, force: true });
+  symlinkSync(box.dlq, box.fresh, "dir");
+  const bytes = plantUnknown("m1.json", "aliased-d");
+  const reason = "class: unresolvable-principal\nkept reason\n";
+  writeFileSync(join(box.dlq, "m1.json.reason"), reason);
+
+  const client = new MailClient(mailDir, undefined, TO, verifier());
+  await client.deliverNext();
+
+  expect(readFileSync(join(box.dlq, "m1.json"), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, "m1.json.reason"), "utf-8")).toBe(reason);
+  expect(dlqJson(box.dlq)).toEqual(["m1.json"]);
+}, 30_000);
+
+test("(e) a competing reason file wins the exclusive create and the record gets another name", async () => {
+  const box = getInbox(TO);
+  const bytes = plantUnknown("m1.json", "competing-e");
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeFileSync;
+  const competing = "competing reason bytes\n";
+  let intercepted = false;
+  const dlqPrefix = join(realpathSync(box.root), "dlq") + "/";
+  const openSpy = spyOn(fs, "openSync").mockImplementation(((path: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (!intercepted && String(path).endsWith(".reason") && String(path).startsWith(dlqPrefix)) {
+      intercepted = true;
+      realWrite(String(path), competing, { flag: "wx" });
+    }
+    return realOpen(path, flags, mode);
+  }) as typeof fs.openSync);
+  try {
+    await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+  } finally { openSpy.mockRestore(); }
+
+  expect(intercepted).toBe(true);
+  expect(readFileSync(join(box.dlq, "m1.json.reason"), "utf-8")).toBe(competing);
+  expect(existsSync(join(box.dlq, "m1.json"))).toBe(false);
+  const names = dlqJson(box.dlq);
+  expect(names).toHaveLength(1);
+  expect(names[0].startsWith("new-")).toBe(true);
+  expect(readFileSync(join(box.dlq, names[0]), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${names[0]}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);
+
+test("(f) a link collision keeps the occupant and the source, and withdraws the reason", async () => {
+  const box = getInbox(TO);
+  const bytes = plantUnknown("m1.json", "collision-f");
+  const occupant = "occupant record\n";
+  const realLink = fs.linkSync;
+  const dlqPrefix = join(realpathSync(box.root), "dlq") + "/";
+  let planted = false;
+  const linkSpy = spyOn(fs, "linkSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+    if (!planted && String(to).startsWith(dlqPrefix)) {
+      planted = true;
+      fs.writeFileSync(String(to), occupant);
+    }
+    return realLink(from, to);
+  }) as typeof fs.linkSync);
+  try {
+    await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+  } finally { linkSpy.mockRestore(); }
+
+  expect(planted).toBe(true);
+  expect(readFileSync(join(box.dlq, "m1.json"), "utf-8")).toBe(occupant);
+  expect(readFileSync(join(box.fresh, "m1.json"), "utf-8")).toBe(bytes);
+  expect(existsSync(join(box.dlq, "m1.json.reason"))).toBe(false);
+  expect(dlqJson(box.dlq)).toEqual(["m1.json"]);
+}, 30_000);
+
+test("(g) a failed source unlink withdraws the published entry; a retry publishes one", async () => {
+  const box = getInbox(TO);
+  const bytes = plantUnknown("m1.json", "unlink-g");
+  const source = join(realpathSync(box.root), "new", "m1.json");
+  const realUnlink = fs.unlinkSync;
+  let failed = false;
+  const unlinkSpy = spyOn(fs, "unlinkSync").mockImplementation(((path: fs.PathLike) => {
+    if (!failed && String(path) === source) {
+      failed = true;
+      throw Object.assign(new Error("unlink failed"), { code: "EIO" });
+    }
+    return realUnlink(path);
+  }) as typeof fs.unlinkSync);
+  const client = new MailClient(mailDir, undefined, TO, verifier());
+  try {
+    await client.deliverNext();
+  } finally { unlinkSpy.mockRestore(); }
+
+  expect(failed).toBe(true);
+  expect(readFileSync(source, "utf-8")).toBe(bytes);
+  expect(dlqJson(box.dlq)).toEqual([]);
+
+  await client.deliverNext();
+  expect(dlqJson(box.dlq)).toEqual(["m1.json"]);
+  expect(existsSync(source)).toBe(false);
 }, 30_000);
