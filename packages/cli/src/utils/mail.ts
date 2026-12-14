@@ -1325,8 +1325,8 @@ function placementPending(root: string, filename: string): boolean {
  * Move a record into dlq/ under a name with no record or `.reason` file. The
  * reason, when supplied, is written under the selected name first through a
  * file this call creates exclusively. A failed write or sync removes that file
- * best-effort; a failed rename removes it when the destination is absent. When
- * removal also fails, the raised error names both failures.
+ * best-effort. After a failed rename, cleanup of the reason this call created
+ * is best-effort.
  * Entries present at selection under the mailbox lock are preserved.
  */
 function moveIntoDlq(
@@ -1974,7 +1974,8 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
     // cleanup; cannot undo the promotion above).
     try {
       const staleReason = join(dirs.dlq, `${filename}.reason`);
-      if (existsSync(staleReason)) rmSync(staleReason, { force: true });
+      if (sameDirectory(dirname(filePath), dirs.dlq) && existsSync(staleReason))
+        rmSync(staleReason, { force: true });
     } catch {
       // best effort
     }

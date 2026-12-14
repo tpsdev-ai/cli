@@ -1,1 +1,1 @@
-- **A relayed resend after a permanent nack with no `.reason` file is acknowledged and reuses the stored record.** A missing reason is tolerated only for a permanent nack; any other reason sync failure still refuses the resend.
+- **A matching resend can reuse a permanently nacked DLQ record that has no reason file.**

@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { hasCommittedMessageId, mailboxReplayStore } from "@tpsdev-ai/agent";
-import { checkMessages, getInbox, nackMessage, promote, recoverPromoted, sendMessage, verifyMailAction } from "../src/utils/mail.js";
+import { checkMessages, getInbox, nackMessage, promote, recoverPromoted, redriveRetryable, sendMessage, verifyMailAction } from "../src/utils/mail.js";
 import { deliverPendingMail } from "../src/utils/mail-relay.js";
 import { mailLockPath, processStartToken } from "../src/utils/mail-lock.js";
 import { buildSignedEnvelope, startStubFlair, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
@@ -531,4 +531,47 @@ test("R2: a failed record rename removes this call's reason, and a retry leaves 
   expect(retried.ok).toBe(false);
   expect(records(box.dlq)).toEqual([file]);
   expect(readdirSync(box.dlq).filter((name) => name.endsWith(".reason"))).toEqual([`${file}.reason`]);
+});
+
+test("a new/ promotion preserves another record's retry reason", async () => {
+  const { box, file, reason } = await quarantine("quarantined original", "reason-owner-new-promotion");
+  const sibling = signedRecord("same-named new record", "same-named-new-promotion");
+  writeFileSync(join(box.fresh, file), JSON.stringify(sibling.record, null, 2));
+
+  const promoted = await promote(TO, join(box.fresh, file));
+
+  expect(promoted.ok).toBe(true);
+  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toBe(reason);
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toContain("quarantined original");
+});
+
+test("R2: a 210-byte multibyte basename keeps its name and a 211-byte one is stored short, and both redrive", async () => {
+  const box = getInbox(TO);
+  const name210 = `é${"a".repeat(203)}.json`;
+  const name211 = `é${"a".repeat(204)}.json`;
+  expect(Buffer.byteLength(name210)).toBe(210);
+  expect(Buffer.byteLength(name211)).toBe(211);
+  const record210 = signedRecord("multibyte two-ten", "multibyte-210-r2");
+  const record211 = signedRecord("multibyte two-eleven", "multibyte-211-r2");
+  mkdirSync(box.fresh, { recursive: true });
+  writeFileSync(join(box.fresh, name210), JSON.stringify(record210.record, null, 2));
+  writeFileSync(join(box.fresh, name211), JSON.stringify(record211.record, null, 2));
+
+  process.env.FLAIR_URL = "http://127.0.0.1:1";
+  await checkMessages(TO);
+  process.env.FLAIR_URL = stub.url;
+
+  expect(records(box.dlq)).toContain(name210);
+  const short = records(box.dlq).filter((name) => name !== name210);
+  expect(short).toHaveLength(1);
+  expect(short[0]!).toMatch(/^new-[0-9a-f-]{36}\.json$/);
+  expect(readFileSync(join(box.dlq, `${name210}.reason`), "utf-8")).toContain("class: verify-unavailable");
+  expect(readFileSync(join(box.dlq, `${short[0]!}.reason`), "utf-8")).toContain("class: verify-unavailable");
+
+  const redriven = await redriveRetryable(TO, box.dlq);
+
+  expect(redriven.map((result) => result.message.id).sort()).toEqual(["id-multibyte-210-r2", "id-multibyte-211-r2"]);
+  expect(records(box.dlq)).toEqual([]);
+  expect(existsSync(join(box.cur, name210))).toBe(true);
+  expect(existsSync(join(box.cur, short[0]!))).toBe(true);
 });
