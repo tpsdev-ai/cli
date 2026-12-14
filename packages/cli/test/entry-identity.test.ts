@@ -21,7 +21,7 @@ interface RunResult {
  * Run a command and settle on the CHILD's `exit` event, never on its output
  * pipes closing. A process the child leaves behind (detached, but still
  * holding the inherited stdout/stderr descriptors) keeps `close` from ever
- * firing, which stalls a synchronous spawn past its own timeout. `exit` fires
+ * firing, so a call that waits for that event cannot settle. `exit` fires
  * when the direct child ends; output is drained for a bounded window after
  * that, then the call returns.
  *
