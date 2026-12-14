@@ -83,7 +83,7 @@ function presenceDot(status: PresenceRecord["presenceStatus"], nc: boolean): str
 /**
  * The mark for a WAITING row: a fresh `waiting` activity means the agent waits
  * on a person. Magenta diamond with colour; the word WAITING without it, so
- * the state survives NO_COLOR and a pipe.
+ * the state survives `--no-color`.
  */
 function waitingMark(nc: boolean): string {
   return nc ? "WAITING" : magenta("◆", nc);
