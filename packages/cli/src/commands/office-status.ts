@@ -165,12 +165,24 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
 
   function a(method: string, path: string) { return makeAuth(viewerId, kp, method, path); }
 
-  // Fetch agents
+  // Fetch agents. The body is the Agent list the board renders: keep only
+  // object entries with a string `id`. A body that is not an array leaves the
+  // board with no Agent list, which it shows as unavailable.
   let agents: FlairAgent[] = [];
+  let agentListUnavailable = false;
   try {
     const auth = a("GET", "/Agent/");
     const res = await fetch(`${flairUrl}/Agent/`, auth ? { headers: { Authorization: auth } } : {});
-    if (res.ok) { agents = await res.json() as FlairAgent[]; }
+    if (res.ok) {
+      const body = await res.json();
+      if (Array.isArray(body)) {
+        agents = body.filter((entry): entry is FlairAgent =>
+          typeof entry === "object" && entry !== null && typeof (entry as { id?: unknown }).id === "string"
+        );
+      } else {
+        agentListUnavailable = true;
+      }
+    }
     else { console.error(`Flair unreachable at ${flairUrl} (HTTP ${res.status})`); process.exit(1); }
   } catch { console.error(`Flair unreachable at ${flairUrl}. Is it running?`); process.exit(1); }
 
@@ -245,6 +257,10 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
     dim(`  ${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
   );
   console.log(dim("─".repeat(74), nc));
+
+  if (agentListUnavailable) {
+    console.log(`${dim("?", nc)} ${dim("Agent list unavailable", nc)}`);
+  }
 
   for (const ag of rows) {
     const id   = ag.id ?? ag.agentId ?? "?";

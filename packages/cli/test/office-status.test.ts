@@ -92,7 +92,7 @@ const AGENT_LIST = [
  */
 async function status(
   answer: FlairRoutes,
-  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
+  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: unknown; afterAgentRead?: (keyPath: string) => void } = {},
 ): Promise<string> {
   stub.stop();
   output.length = 0;
@@ -487,6 +487,78 @@ describe("cli#1153 — office status argument parsing", () => {
       rmSync(home, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("office status emits ANSI colour and office status --no-color removes it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cli1155-color-"));
+    writeKeyFile(join(home, ".tps", "identity"), "viewer-a", SEED);
+    const server = Bun.serve({
+      port: 0,
+      fetch: stubFlairHandler({ [VIEWER]: SEED }, (req, url) => {
+        if (req.method !== "GET") return undefined;
+        if (url.pathname === "/Agent/") return Response.json(PARSED_AGENTS);
+        if (url.pathname === "/Presence") return Response.json([]);
+        return undefined;
+      }),
+    });
+    // office-status writes ANSI itself and does not consult the TTY, so a child
+    // process captures colour without forcing FORCE_COLOR.
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn(["bun", TPS_BIN, ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HOME: home,
+          TPS_AGENT_ID: "viewer-a",
+          TPS_REPO: "",
+          FLAIR_URL: `http://127.0.0.1:${server.port}`,
+        },
+      });
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, status: exitCode };
+    };
+    try {
+      const coloured = await run(["office", "status"]);
+      expect(coloured.status).toBe(0);
+      expect(coloured.stdout).toContain("\x1b");
+
+      const plain = await run(["office", "status", "--no-color"]);
+      expect(plain.status).toBe(0);
+      expect(plain.stdout).not.toContain("\x1b");
+    } finally {
+      server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
+/**
+ * cli#1155 — the board validates the Agent list before it renders rows: an
+ * array keeps only object entries with a string `id`, and a body that is not
+ * an array renders the Agent list as unavailable.
+ */
+describe("cli#1155 — office status validates the Agent list", () => {
+  const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
+
+  test("a null, a string and a numeric-id entry are dropped and the one valid record renders", async () => {
+    const out = await status(presenceRoute([]), {
+      agents: [null, "agent-x", { id: 7 }, { id: "agent-a", name: "Agent A", role: "engineer", status: "active" }],
+    });
+    expect(out).toContain("Agent A");
+    expect(out.match(/Agent A/g)?.length).toBe(1);
+    expect(out).not.toContain("agent-x");
+    expect(questionRows(out)).toEqual([]);
+  });
+
+  test("a non-array Agent body renders the Agent list as unavailable", async () => {
+    const out = await status(presenceRoute([]), { agents: { agents: [] } });
+    expect(out).toContain("Agent list unavailable");
+    expect(questionRows(out)).toHaveLength(1);
+  });
 });
 
 /**

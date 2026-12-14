@@ -824,7 +824,7 @@ async function main() {
           flairUrl: process.env.FLAIR_URL,
           repo: process.env.TPS_REPO,
           json: cli.flags.json,
-          noColor: Boolean(cli.flags["no-color"]),
+          noColor: cli.flags.color === false,
           all: Boolean(cli.flags.all),
         });
         break;

@@ -1,0 +1,1 @@
+- **`tps office status --no-color` turns colour off, and the board validates the Agent list.** meow parses `--no-color` as `color: false`, which the board now reads. A non-array Agent body renders the Agent list as unavailable, and an array keeps only object entries with a string `id`.
