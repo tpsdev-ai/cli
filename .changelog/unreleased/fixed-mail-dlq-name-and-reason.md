@@ -1,0 +1,1 @@
+- **A CLI rejection or permanent-nack move keeps the basename only when it is at most 210 bytes and both record and reason names are free.** This covers existing records; otherwise the move uses a short `<source>-<uuid>.json` name. Relay publication keeps a keyed basename whose reason name is occupied.

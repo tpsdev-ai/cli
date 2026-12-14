@@ -1,0 +1,1 @@
+- **For rejection and permanent-nack moves into `dlq/`, the CLI skips occupied names.** During `new/` rejection, lease recovery, permanent nack and placement mismatch, selection checks both the record and reason names under the mailbox lock. ([#1151](https://github.com/tpsdev-ai/cli/issues/1151))

@@ -1,0 +1,1 @@
+- **A matching resend can reuse a permanently nacked DLQ record that has no reason file.**
