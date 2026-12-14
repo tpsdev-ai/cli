@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MailClient } from "@tpsdev-ai/agent";
 import { runBranch, writeBranchConf } from "../src/commands/branch.js";
-import { gcMessages, getInbox } from "../src/utils/mail.js";
+import { gcMessages, getInbox, nackMessage, promote } from "../src/utils/mail.js";
 import { drainOutbox } from "../src/utils/outbox.js";
 import * as ws from "../src/utils/ws-noise-transport.js";
 import { generateKeyPair, initHostIdentity, registerBranch, saveKeyPair } from "../src/utils/identity.js";
@@ -317,4 +317,44 @@ esac
       expect(drainOutbox(false)).toHaveLength(action === "drop" ? 0 : 2);
     });
   }
+
+  test("a resend after a reasonless permanent nack is ACKed accepted", async () => {
+    const body = delivery({ content: "quarantine me" });
+    await deliver(body);
+    expect(acks().map((ack) => ack.body)).toEqual([{ id: body.id, accepted: true }]);
+
+    const inbox = getInbox("local");
+    const name = dirFiles(inbox.fresh)[0]!;
+    const rejected = await promote("local", join(inbox.fresh, name));
+    expect(rejected.ok).toBe(false);
+    expect(dirFiles(inbox.dlq)).toEqual([name]);
+    const reasonPath = join(inbox.dlq, `${name}.reason`);
+    const orphan = fs.readFileSync(reasonPath, "utf-8");
+    expect(orphan).toContain("class: invalid");
+
+    const aged = JSON.parse(fs.readFileSync(join(inbox.dlq, name), "utf-8"));
+    aged.receivedAt = "2000-01-01T00:00:00.000Z";
+    fs.writeFileSync(join(inbox.dlq, name), JSON.stringify(aged));
+    const clock = spyOn(Date, "now").mockReturnValue(Date.parse("2026-06-01T00:00:00.000Z"));
+    try { expect(gcMessages("local", "24h", undefined, "1s")).toBe(1); }
+    finally { clock.mockRestore(); }
+    expect(dirFiles(inbox.dlq)).toEqual([]);
+    expect(fs.readFileSync(reasonPath, "utf-8")).toBe(orphan);
+
+    await deliver(body);
+    expect(acks()).toHaveLength(2);
+    const republished = JSON.parse(fs.readFileSync(join(inbox.fresh, dirFiles(inbox.fresh)[0]!), "utf-8"));
+    nackMessage("local", republished.id, "permanent failure", "permanent");
+    expect(counts().dlq).toBe(1);
+    expect(fs.readFileSync(reasonPath, "utf-8")).toBe(orphan);
+
+    await deliver(body);
+    expect(acks().map((ack) => ack.body)).toEqual([
+      { id: body.id, accepted: true },
+      { id: body.id, accepted: true },
+      { id: body.id, accepted: true },
+    ]);
+    expect(counts()).toEqual({ fresh: 0, cur: 0, dlq: 1 });
+    expect(fs.readFileSync(reasonPath, "utf-8")).toBe(orphan);
+  });
 });
