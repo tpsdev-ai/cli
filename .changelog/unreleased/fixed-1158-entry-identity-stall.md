@@ -1,0 +1,1 @@
+- **The CLI identity test finishes in bounded time even if the spawned CLI leaves a process holding its output.** The cases run the built CLI with an async spawn, settle on the child's `exit` event, and use a 10 s timeout that sends SIGKILL.
