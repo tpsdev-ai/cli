@@ -1,1 +1,1 @@
-- **Show a fresh `waiting` agent first on the office board with its current task.**
+- **Show a fresh `waiting` agent first on the office board, with its current task when one is supplied.**

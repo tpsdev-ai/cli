@@ -90,6 +90,19 @@ function waitingMark(nc: boolean): string {
 }
 
 /**
+ * The mark column's width: the plain WAITING mark. Every row reserves it, so
+ * the columns after it start at the same offset with and without a waiter.
+ */
+const MARK_WIDTH = "WAITING".length;
+
+/** A mark padded to the mark column and its separator, counting visible characters only. */
+function markCell(mark: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate — skip the SGR styling when measuring
+  const width = mark.replace(/\x1b\[[0-9;]*m/g, "").length;
+  return mark + " ".repeat(Math.max(1, MARK_WIDTH + 1 - width));
+}
+
+/**
  * Replace terminal control characters (C0 0x00-0x1F, DEL 0x7F, C1 0x80-0x9F)
  * in a table value with U+FFFD, so each becomes visible. Widths are minimums, not caps.
  * Flair caps a current task but does not redact its content
@@ -237,7 +250,7 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   const rows = opts.all ? agents : agents.filter((ag) => !isDeactivated(ag) && ag.kind !== "human");
 
   // A row waits while its Presence activity is `waiting` and still fresh. A
-  // stale waiting activity is an ordinary row and keeps its place.
+  // stale waiting activity is an ordinary row and keeps its order among the other ordinary rows.
   const idOf = (ag: FlairAgent): string => ag.id ?? ag.agentId ?? "?";
   const isWaiting = (ag: FlairAgent): boolean => {
     const rec = presenceByAgent.get(idOf(ag));
@@ -296,7 +309,7 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   console.log(`${bold("⚒️  TPS Office", nc)}  ${dim(now, nc)}`);
   console.log(dim("─".repeat(74), nc));
   console.log(
-    dim(`  ${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
+    dim(`${markCell("")}${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
   );
   console.log(dim("─".repeat(74), nc));
 
@@ -316,7 +329,7 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
     const dot  = state === "unavailable" ? dim("?", nc) : waiting ? waitingMark(nc) : rec ? presenceDot(rec.presenceStatus, nc) : dim("·", nc);
     const doingColored = waiting ? magenta(doing, nc) : state !== "unavailable" && rec?.currentTask ? cyan(doing, nc) : dim(doing, nc);
 
-    console.log(`${dot} ${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
+    console.log(`${markCell(dot)}${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
 
     // Sub-lines: git + cursor
     const git = gitBranchStatus(ag.workspace);
