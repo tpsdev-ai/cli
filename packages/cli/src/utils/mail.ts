@@ -1322,9 +1322,9 @@ function placementPending(root: string, filename: string): boolean {
 /**
  * Move a record into dlq/ under a name with no record or `.reason` file. The
  * reason, when supplied, is written under the selected name first through a
- * file this call creates exclusively. A failed write, sync or close removes
- * that file best-effort; when the removal also fails, the raised error names
- * both failures. An existing file is never replaced or removed.
+ * file this call creates exclusively. A failed write or sync removes that file
+ * best-effort; when removal also fails, the raised error names both failures.
+ * Entries present at selection under the mailbox lock are preserved.
  */
 function moveIntoDlq(
   sourcePath: string,
