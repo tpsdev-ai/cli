@@ -29,7 +29,7 @@ interface FlairAgent {
   runtime?: string | null;
   model?: string;
   workspace?: string;
-  status?: string;
+  status?: string | null;
   lastHeartbeat?: string;
 }
 
@@ -167,27 +167,36 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
 
   // Fetch agents. The body is the Agent list the board renders: keep only
   // object entries whose `id` is a non-empty string without "/" (it names the
-  // cursor file), whose `status` is absent, null or a string (null counts as
-  // deactivated), and whose other fields are absent or strings. A body that is
-  // not an array leaves the board with no Agent list: the table says "Agent
-  // list unavailable" and the JSON adds `agentListUnavailable: true`.
+  // cursor file). The optional string fields agentId, name, role, model, kind
+  // and workspace are each absent, null or a string; a null is normalized to
+  // absent. `status` is absent, null or a string. A body that decoded as JSON
+  // but is not an array leaves the board with no Agent list: the table says
+  // "Agent list unavailable" and the JSON adds `agentListUnavailable: true`.
   let agents: FlairAgent[] = [];
   let agentListUnavailable = false;
-  const stringOrAbsent = (value: unknown) => value === undefined || typeof value === "string";
   try {
     const auth = a("GET", "/Agent/");
     const res = await fetch(`${flairUrl}/Agent/`, auth ? { headers: { Authorization: auth } } : {});
     if (res.ok) {
       const body = await res.json();
       if (Array.isArray(body)) {
-        agents = body.filter((entry): entry is FlairAgent => {
-          if (typeof entry !== "object" || entry === null) return false;
+        const optionalStrings = ["agentId", "name", "role", "model", "kind", "workspace"] as const;
+        const kept: FlairAgent[] = [];
+        for (const entry of body) {
+          if (typeof entry !== "object" || entry === null) continue;
           const record = entry as Record<string, unknown>;
-          if (typeof record.id !== "string" || record.id.length === 0 || record.id.includes("/")) return false;
-          if (record.status !== undefined && record.status !== null && typeof record.status !== "string") return false;
-          return ["agentId", "name", "role", "model", "kind", "workspace"]
-            .every((field) => stringOrAbsent(record[field]));
-        });
+          if (typeof record.id !== "string" || record.id.length === 0 || record.id.includes("/")) continue;
+          if (record.status !== undefined && record.status !== null && typeof record.status !== "string") continue;
+          const agent = { ...record } as FlairAgent;
+          let accepted = true;
+          for (const field of optionalStrings) {
+            const value = record[field];
+            if (value === null) { delete agent[field]; continue; }
+            if (value !== undefined && typeof value !== "string") { accepted = false; break; }
+          }
+          if (accepted) kept.push(agent);
+        }
+        agents = kept;
       } else {
         agentListUnavailable = true;
       }

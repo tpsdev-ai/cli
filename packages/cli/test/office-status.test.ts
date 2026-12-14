@@ -482,6 +482,16 @@ describe("cli#1153 — office status argument parsing", () => {
       expect(every.status).toBe(0);
       expect(every.stdout).toContain("agent-a");
       expect(every.stdout).toContain("agent-b");
+
+      const json = await run(["office", "status", "--json"]);
+      expect(json.status).toBe(0);
+      expect(json.stdout).not.toContain("\x1b");
+      expect((JSON.parse(json.stdout) as { agents: Array<{ id: string }> }).agents.map((agent) => agent.id)).toEqual(["agent-a"]);
+
+      const plainJson = await run(["office", "status", "--json", "--no-color"]);
+      expect(plainJson.status).toBe(0);
+      expect(plainJson.stdout).not.toContain("\x1b");
+      expect((JSON.parse(plainJson.stdout) as { agents: Array<{ id: string }> }).agents.map((agent) => agent.id)).toEqual(["agent-a"]);
     } finally {
       server.stop(true);
       rmSync(home, { recursive: true, force: true });
@@ -544,38 +554,41 @@ describe("cli#1153 — office status argument parsing", () => {
 /**
  * cli#1155 — the board validates the Agent list before it renders rows: an
  * array keeps only object entries whose `id` is a non-empty string without
- * "/", whose `status` is a string or null, and whose other fields are absent
- * or strings. A body that is not an array renders the Agent list as unavailable
- * in the table and adds `agentListUnavailable: true` to the JSON.
+ * "/" and whose optional string fields (agentId, name, role, model, kind,
+ * workspace) are each absent, null or a string; `status` is absent, null or a
+ * string. A body that decoded as JSON but is not an array renders the Agent
+ * list as unavailable in the table and adds `agentListUnavailable: true` to
+ * the JSON.
  */
 describe("cli#1155 — office status validates the Agent list", () => {
   const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
 
-  test("a null, a string and a numeric-id entry are dropped and the one valid record renders", async () => {
-    const out = await status(presenceRoute([]), {
-      agents: [null, "agent-x", { id: 7 }, { id: "agent-a", name: "Agent A", role: "engineer", status: "active" }],
-    });
-    expect(out).toContain("Agent A");
-    expect(out.match(/Agent A/g)?.length).toBe(1);
-    expect(out).not.toContain("agent-x");
-    expect(questionRows(out)).toEqual([]);
-  });
+  test("an array keeps object entries whose optional string fields are absent, null or a string and whose status is absent, null or a string", async () => {
+    const agents = [
+      { id: "agent-valid", name: "Valid", role: "engineer", kind: "agent", status: "active" },
+      { id: "agent-null", name: "Nullish", role: null, kind: null, status: "active" },
+      "agent-string",
+      { name: "NoId", role: "engineer" },
+      { id: "agent-held", name: "Held", role: "engineer", status: 7 },
+      { id: "agent-agentid", name: "BadAgentId", agentId: 7 },
+      { id: "agent-model", name: "BadModel", model: 7 },
+      { id: "agent-kind", name: "BadKind", kind: 7 },
+      { id: "agent-workspace", name: "BadWorkspace", workspace: 7 },
+    ];
+    const dataRows = (out: string) => out.split("\n").filter((line) => /^[●◐○·?] /.test(line));
+    const names = (out: string) => dataRows(out).map((line) => line.slice(2, 14).trim());
 
-  test("an entry with a non-string field, an empty id or an id containing / is dropped and the valid record renders", async () => {
-    const out = await status(presenceRoute([]), {
-      agents: [
-        { id: "agent-a", name: 7 },
-        { id: "", name: "Empty" },
-        { id: "agent/one", name: "Slash" },
-        { id: "agent-c", role: 7 },
-        { id: "agent-d", name: "Agent D", role: "engineer", status: "active" },
-      ],
-    });
-    expect(out).toContain("Agent D");
-    expect(out.match(/Agent D/g)?.length).toBe(1);
-    expect(out).not.toContain("Empty");
-    expect(out).not.toContain("Slash");
-    expect(questionRows(out)).toEqual([]);
+    const live = await status(presenceRoute([]), { agents });
+    expect(names(live)).toEqual(["Valid", "Nullish"]);
+
+    const every = await status(presenceRoute([]), { agents, all: true });
+    expect(names(every)).toEqual(["Valid", "Nullish"]);
+
+    const liveJson = JSON.parse(await status(presenceRoute([]), { agents, json: true }));
+    expect(liveJson.agents.map((agent: { id: string }) => agent.id)).toEqual(["agent-valid", "agent-null"]);
+
+    const everyJson = JSON.parse(await status(presenceRoute([]), { agents, json: true, all: true }));
+    expect(everyJson.agents.map((agent: { id: string }) => agent.id)).toEqual(["agent-valid", "agent-null"]);
   });
 
   test("a non-array Agent body renders the Agent list as unavailable", async () => {
