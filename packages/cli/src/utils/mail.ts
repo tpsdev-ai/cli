@@ -1321,8 +1321,10 @@ function placementPending(root: string, filename: string): boolean {
 
 /**
  * Move a record into dlq/ under a name with no record or `.reason` file. The
- * reason is written under the selected name first; a failed write removes the
- * file this call created and never an existing one.
+ * reason, when supplied, is written under the selected name first through a
+ * file this call creates exclusively. A failed write, sync or close removes
+ * that file best-effort; when the removal also fails, the raised error names
+ * both failures. An existing file is never replaced or removed.
  */
 function moveIntoDlq(
   sourcePath: string,
@@ -1337,15 +1339,29 @@ function moveIntoDlq(
   if (options.keepSourceOnCollision && name !== filename) return null;
   if (cls !== undefined) {
     const sidecar = join(dlqDir, `${name}.reason`);
+    let fd: number;
     try {
-      writeFileSync(sidecar, reasonSidecarText(cls, reason ?? ""), { encoding: "utf-8", flag: "wx" });
+      fd = openSync(sidecar, "wx");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
-        try { rmSync(sidecar, { force: true }); } catch { /* the write did not complete */ }
+      // The exclusive open created nothing: EEXIST, EACCES and every other
+      // failure here leave every existing file untouched.
+      throw err;
+    }
+    try {
+      writeFileSync(fd, reasonSidecarText(cls, reason ?? ""), "utf-8");
+      if (options.syncReason) fsyncSync(fd);
+      closeSync(fd);
+    } catch (err) {
+      try { closeSync(fd); } catch { /* already closed or unusable */ }
+      try {
+        rmSync(sidecar, { force: true });
+      } catch (removeError) {
+        const writeMessage = err instanceof Error ? err.message : String(err);
+        const removeMessage = removeError instanceof Error ? removeError.message : String(removeError);
+        throw new Error(`reason sidecar creation failed: ${writeMessage}; removing ${sidecar} also failed: ${removeMessage}`);
       }
       throw err;
     }
-    if (options.syncReason) syncMailFile(sidecar);
   }
   renameSync(sourcePath, join(dlqDir, name));
   return name;

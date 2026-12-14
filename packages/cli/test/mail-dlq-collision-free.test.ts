@@ -1,6 +1,7 @@
 /**
- * An incoming move into dlq/ never replaces an existing record or its reason.
- * Four fixtures, each with real files in an isolated mail root.
+ * A `dlq/` move the CLI makes for a listed rejection or a permanent nack never
+ * replaces an existing record or its reason.
+ * Each case uses real files in an isolated mail root.
  */
 import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -9,6 +10,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { hasCommittedMessageId, mailboxReplayStore } from "@tpsdev-ai/agent";
 import { checkMessages, getInbox, nackMessage, promote, recoverPromoted, sendMessage } from "../src/utils/mail.js";
+import { mailLockPath, processStartToken } from "../src/utils/mail-lock.js";
 import { buildSignedEnvelope, startStubFlair, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
 
 const SENDER_SEED = Buffer.alloc(32, 0x11);
@@ -83,9 +85,94 @@ test("T1: same-named new/ and cur/ strays leave a retryable pair intact and each
   const strayCur = JSON.stringify({ id: "stray-cur", from: FROM, to: TO, body: "stray cur record", timestamp: new Date().toISOString(), read: false }, null, 2);
   writeFileSync(join(box.fresh, file), strayNew);
   writeFileSync(join(box.cur, file), strayCur);
+  const dlqBefore = readdirSync(box.dlq).sort();
+  const realOpen = fs.openSync;
+  const realWrite = fs.writeFileSync;
+  const realRm = fs.rmSync;
+  const realFsync = fs.fsyncSync;
 
-  expect((await recoverPromoted(TO, join(box.cur, file))).ok).toBe(false);
+  // A rejection that cannot create its reason file moves nothing: the source,
+  // the occupant and its reason stay where they are.
+  for (const code of ["EACCES", "EEXIST"] as const) {
+    const openFault = spyOn(fs, "openSync").mockImplementation((((path, ...rest) => {
+      if (String(path).endsWith(".reason")) throw Object.assign(new Error(`${code}: reason not created`), { code });
+      return realOpen(path, ...rest);
+    }) as typeof fs.openSync));
+    const removals: string[] = [];
+    const removalsSpy = spyOn(fs, "rmSync").mockImplementation(((...args: Parameters<typeof fs.rmSync>) => {
+      if (String(args[0]).endsWith(".reason")) removals.push(String(args[0]));
+      return realRm(...args);
+    }) as typeof fs.rmSync);
+    expect((await promote(TO, join(box.fresh, file))).ok).toBe(false);
+    expect(removals).toEqual([]);
+    removalsSpy.mockRestore();
+    openFault.mockRestore();
+    expect(existsSync(join(box.fresh, file))).toBe(true);
+    expect(readdirSync(box.dlq).sort()).toEqual(dlqBefore);
+  }
+
+  // A partial write removes only the file this call created.
+  const trackFd = (paths: Map<number, string>) => spyOn(fs, "openSync").mockImplementation((((path, ...rest) => {
+    const fd = realOpen(path, ...rest);
+    paths.set(fd, String(path));
+    return fd;
+  }) as typeof fs.openSync));
+  const failWrite = (paths: Map<number, string>) => spyOn(fs, "writeFileSync").mockImplementation(((...args: Parameters<typeof fs.writeFileSync>) => {
+    if (typeof args[0] === "number" && paths.get(args[0])?.endsWith(".reason")) {
+      realWrite(args[0], "class: inv");
+      throw new Error("write interrupted");
+    }
+    return realWrite(...args);
+  }) as typeof fs.writeFileSync);
+
+  const partialPaths = new Map<number, string>();
+  let openTracker = trackFd(partialPaths);
+  let partialWrite = failWrite(partialPaths);
   expect((await promote(TO, join(box.fresh, file))).ok).toBe(false);
+  partialWrite.mockRestore();
+  openTracker.mockRestore();
+  expect(readdirSync(box.dlq).sort()).toEqual(dlqBefore);
+  expect(existsSync(join(box.fresh, file))).toBe(true);
+
+  // When that removal also fails, the raised error names both failures.
+  const logged: string[] = [];
+  const consoleError = spyOn(console, "error").mockImplementation(((...args: unknown[]) => {
+    logged.push(args.map((value) => String(value)).join(" "));
+  }) as typeof console.error);
+  const removalPaths = new Map<number, string>();
+  const removalOpen = trackFd(removalPaths);
+  const removalWrite = failWrite(removalPaths);
+  const removeFault = spyOn(fs, "rmSync").mockImplementation(((...args: Parameters<typeof fs.rmSync>) => {
+    if (String(args[0]).endsWith(".reason")) throw new Error("remove unavailable");
+    return realRm(...args);
+  }) as typeof fs.rmSync);
+  expect((await promote(TO, join(box.fresh, file))).ok).toBe(false);
+  removalWrite.mockRestore();
+  removalOpen.mockRestore();
+  removeFault.mockRestore();
+  consoleError.mockRestore();
+  expect(logged.join("\n")).toContain("write interrupted");
+  expect(logged.join("\n")).toContain("remove unavailable");
+  const leftover = readdirSync(box.dlq).filter((name) => name.endsWith(".reason") && !dlqBefore.includes(name));
+  expect(leftover).toHaveLength(1);
+  rmSync(join(box.dlq, leftover[0]!), { force: true });
+
+  // A live foreign owner holds the mailbox lock: the invalid new/ record is
+  // rejected on the spot and moves only after the lock is free and retried.
+  const lockDir = mailLockPath(box.root);
+  const ownerToken = processStartToken(process.ppid);
+  if (!ownerToken) throw new Error("expected a process start token");
+  mkdirSync(lockDir);
+  writeFileSync(join(lockDir, "owner.json"), JSON.stringify({ pid: process.ppid, startToken: ownerToken }));
+  expect((await promote(TO, join(box.fresh, file))).ok).toBe(false);
+  expect(existsSync(join(box.fresh, file))).toBe(true);
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(record);
+  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toBe(reason);
+  expect(records(box.dlq)).toEqual([file]);
+  rmSync(lockDir, { recursive: true, force: true });
+
+  expect((await promote(TO, join(box.fresh, file))).ok).toBe(false);
+  expect((await recoverPromoted(TO, join(box.cur, file))).ok).toBe(false);
 
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(record);
   expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toBe(reason);
@@ -108,6 +195,30 @@ test("T1: same-named new/ and cur/ strays leave a retryable pair intact and each
   const first = (await checkMessages(TO)).filter((msg) => msg.body === "original during outage").length;
   const second = (await checkMessages(TO)).filter((msg) => msg.body === "original during outage").length;
   expect(first + second).toBe(1);
+
+  // A requested sync that fails removes the reason file this call created and
+  // leaves the source for the next retry.
+  const syncRecord = signedRecord("sync fault", "sync-fault-t1");
+  writeFileSync(join(box.fresh, "sync.json"), JSON.stringify(syncRecord.record, null, 2));
+  writeFileSync(join(box.cur, "sync.json"), "{");
+  mailboxReplayStore(box.root).beginPlacement(syncRecord.envelope.messageId, "sync.json", join(box.cur, "sync.json"));
+  const beforeSync = readdirSync(box.dlq).sort();
+  const syncPaths = new Map<number, string>();
+  const syncOpen = trackFd(syncPaths);
+  const syncFault = spyOn(fs, "fsyncSync").mockImplementation(((fd: number) => {
+    if (syncPaths.get(fd)?.endsWith("sync.json.reason")) throw new Error("sync unavailable");
+    return realFsync(fd);
+  }) as typeof fs.fsyncSync);
+  const syncFailed = await promote(TO, join(box.fresh, "sync.json"));
+  syncFault.mockRestore();
+  syncOpen.mockRestore();
+  expect(syncFailed.ok).toBe(false);
+  expect(existsSync(join(box.fresh, "sync.json"))).toBe(true);
+  expect(readdirSync(box.dlq).sort()).toEqual(beforeSync);
+
+  expect((await promote(TO, join(box.fresh, "sync.json"))).ok).toBe(false);
+  expect(existsSync(join(box.fresh, "sync.json"))).toBe(false);
+  expect(readFileSync(join(box.dlq, "sync.json.reason"), "utf-8")).toContain("class: unverified");
 });
 
 test("T2: permanent nack beside an orphan retryable reason, including a dangling reason link, moves the record under another name", async () => {
@@ -121,11 +232,11 @@ test("T2: permanent nack beside an orphan retryable reason, including a dangling
     if (orphan === "reason file") writeFileSync(join(box.dlq, `${file}.reason`), orphanText);
     else fs.symlinkSync(danglingTarget, join(box.dlq, `${file}.reason`));
 
-    const nacked = { id: "nack-me", from: FROM, to: TO, body: "nacked body", timestamp: new Date().toISOString(), read: false };
+    const nacked = signedRecord("nacked body", "signed-nack").record;
     mkdirSync(box.cur, { recursive: true });
     writeFileSync(join(box.cur, file), JSON.stringify(nacked, null, 2));
 
-    expect(nackMessage(TO, "nack-me", "permanent failure", "permanent")).not.toBeNull();
+    expect(nackMessage(TO, "id-signed-nack", "permanent failure", "permanent")).not.toBeNull();
 
     if (orphan === "reason file") expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toBe(orphanText);
     else expect(fs.readlinkSync(join(box.dlq, `${file}.reason`))).toBe(danglingTarget);
@@ -135,7 +246,7 @@ test("T2: permanent nack beside an orphan retryable reason, including a dangling
     expect(moved).toHaveLength(1);
     expect(moved[0]).not.toBe(file);
     const record = JSON.parse(readFileSync(join(box.dlq, moved[0]!), "utf-8"));
-    expect(record.id).toBe("nack-me");
+    expect(record.id).toBe("id-signed-nack");
     expect(record.nackType).toBe("permanent");
     expect(existsSync(join(box.dlq, `${moved[0]}.reason`))).toBe(false);
 
@@ -212,7 +323,7 @@ test("T3: placement mismatch beside an occupied pair syncs the incoming reason u
   expect(first + second).toBe(1);
 });
 
-test("T4: a failed placement rollback repeated through an outage keeps the basename and delivers once after the ledger commits", async () => {
+test("T4: an outage after a failed placement rollback", async () => {
   const box = getInbox(TO);
   const file = "record.json";
   const incoming = signedRecord("hello", "pending-t4");
@@ -247,13 +358,25 @@ test("T4: a failed placement rollback repeated through an outage keeps the basen
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe("occupied");
   expect(intents(box.root)).toHaveLength(1);
 
+  const intentPath = join(box.root, intents(box.root)[0]!);
+  const intentBefore = readFileSync(intentPath, "utf-8");
+  const realReadFile = fs.readFileSync;
+  const intentFault = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+    if (String(args[0]) === intentPath) throw new Error("intent read unavailable");
+    return realReadFile(...args);
+  }) as typeof fs.readFileSync);
   process.env.FLAIR_URL = "http://127.0.0.1:1";
-  expect(await checkMessages(TO)).toEqual([]);
+  try {
+    expect(await checkMessages(TO)).toEqual([]);
+  } finally {
+    intentFault.mockRestore();
+  }
   process.env.FLAIR_URL = stub.url;
   expect(existsSync(source)).toBe(true);
   expect(readFileSync(source, "utf-8")).toBe(JSON.stringify(incoming.record, null, 2));
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe("occupied");
   expect(intents(box.root)).toHaveLength(1);
+  expect(readFileSync(intentPath, "utf-8")).toBe(intentBefore);
 
   expect(await checkMessages(TO)).toEqual([]);
   expect(existsSync(source)).toBe(false);
@@ -273,6 +396,8 @@ test("T4: a failed placement rollback repeated through an outage keeps the basen
 
 test("a retryable re-rejection of a dlq/ record named through an equivalent path keeps its name and its single record", async () => {
   const { box, file, record } = await quarantine("equivalent spelling", "msg-equiv-1");
+  const reasonPath = join(box.dlq, `${file}.reason`);
+  writeFileSync(reasonPath, "class: storage-unavailable\nPromote rejected at 2026-01-01T00:00:00.000Z\nReason: outage\n");
   const equivalent = `${dirname(box.dlq)}/./dlq/${file}`;
   process.env.FLAIR_URL = "http://127.0.0.1:1";
   const result = await promote(TO, equivalent);
@@ -280,5 +405,21 @@ test("a retryable re-rejection of a dlq/ record named through an equivalent path
   expect(result.ok).toBe(false);
   expect(records(box.dlq)).toEqual([file]);
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(record);
-  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toContain("class: verify-unavailable");
+  expect(readFileSync(reasonPath, "utf-8")).toContain("class: verify-unavailable");
+  expect(readFileSync(reasonPath, "utf-8")).not.toContain("class: storage-unavailable");
+
+  // A placement mismatch for the same dlq/ record updates its reason in place
+  // under the same name.
+  const envelope = JSON.parse(JSON.parse(record).body);
+  const curPath = join(box.cur, file);
+  writeFileSync(curPath, "{");
+  mailboxReplayStore(box.root).beginPlacement(envelope.messageId, file, curPath);
+  writeFileSync(reasonPath, "class: invalid\nPromote rejected at 2026-01-01T00:00:00.000Z\nReason: stale\n");
+  const inPlace = await promote(TO, equivalent);
+  expect(inPlace.ok).toBe(false);
+  if (inPlace.ok) throw new Error("expected refusal");
+  expect(inPlace.reason).toContain("placement-copy-mismatch");
+  expect(records(box.dlq)).toEqual([file]);
+  expect(readFileSync(reasonPath, "utf-8")).toContain("class: unverified");
+  expect(readFileSync(reasonPath, "utf-8")).toContain("Reason: placement-copy-mismatch");
 });
