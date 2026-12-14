@@ -33,10 +33,11 @@
  *
  * Validation covers every field the reader returns, and is all or nothing. A
  * record needs `id`, `presenceStatus`, `lastHeartbeatAt`, `activity`,
- * `lastActivity`, `activityFresh` and `currentTask` (null, or a non-empty
- * trimmed string of at most 200 characters); `runtime` is optional and an
- * absent one reads as null. The whole read is `unavailable` when one record
- * has such a field missing or invalid (a status outside Flair's vocabulary, a
+ * `lastActivity`, `activityFresh` and `currentTask` (null, or the result of
+ * trimming a non-empty string and then slicing it to 200 characters);
+ * `runtime` is optional and an absent one reads as null. The whole read is
+ * `unavailable` when one record has a required field missing or any field
+ * invalid (a status outside Flair's vocabulary, a
  * heartbeat time that is not a finite number), or when two records share an
  * id. Activity and last activity are any string: a value this build does not
  * know is served unchanged, so one row from a newer Flair does not empty the

@@ -17,6 +17,7 @@ import {
   type PresenceRow,
   presenceRecords,
   presenceRoute,
+  stubFlairHandler,
   writeKeyFile,
   type StubFlair,
 } from "./helpers/stub-flair.js";
@@ -91,7 +92,7 @@ const AGENT_LIST = [
  */
 async function status(
   answer: FlairRoutes,
-  opts: { json?: boolean; all?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
+  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
 ): Promise<string> {
   stub.stop();
   output.length = 0;
@@ -103,7 +104,7 @@ async function status(
     }
     return url.pathname === "/Presence" ? answer(req, url, caller) : undefined;
   });
-  await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: true, json: opts.json, all: opts.all });
+  await runOfficeStatus({ flairUrl: stub.url, agentId: VIEWER, keyPath: key, noColor: opts.noColor ?? true, json: opts.json, all: opts.all });
   return output.join("\n");
 }
 
@@ -331,6 +332,13 @@ describe("cli#1153 — office board columns", () => {
     expect(new Set(dots).size).toBe(4);
   });
 
+  test("with colour on, the offline dot is dim", async () => {
+    const agents = [{ id: "agent-c", name: "Agent C", role: "engineer", status: "active" }];
+    const out = await status(presenceRoute([beat("agent-c", 3 * 1440)]), { agents, noColor: false });
+    const line = out.split("\n").find((l) => l.includes("Agent C")) ?? "";
+    expect(line.startsWith("\x1b[2m○\x1b[0m")).toBe(true);
+  });
+
   test("the RUNTIME cell shows a runtime string, and — for an explicit null and for a record with no runtime field", async () => {
     const agents = [
       { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
@@ -436,12 +444,12 @@ describe("cli#1153 — office status argument parsing", () => {
     writeKeyFile(join(home, ".tps", "identity"), "viewer-a", SEED);
     const server = Bun.serve({
       port: 0,
-      fetch(req) {
-        const url = new URL(req.url);
+      fetch: stubFlairHandler({ [VIEWER]: SEED }, (req, url) => {
+        if (req.method !== "GET") return undefined;
         if (url.pathname === "/Agent/") return Response.json(PARSED_AGENTS);
         if (url.pathname === "/Presence") return Response.json([]);
-        return new Response("not found", { status: 404 });
-      },
+        return undefined;
+      }),
     });
     // The stub server answers on this process's event loop, so the child must
     // be awaited asynchronously: a blocking spawn would stall the responses.
