@@ -199,6 +199,23 @@ describe("cli#622 — runDashboard reads the Presence roster", () => {
     expect(out).not.toContain("never seen");
   });
 
+  test("a roster with an unknown activity and an unknown last activity renders every row, and JSON serves both values", async () => {
+    const rows = [
+      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
+    ];
+    const out = await dashboard(presenceRoute(rows));
+    expect(out).not.toContain("Cannot read Presence");
+    expect(row(out, "agent-a")).toContain("active (just now)");
+    expect(row(out, "agent-b")).toContain("active (just now)");
+
+    stub?.stop();
+    logs.length = 0;
+    await dashboard(presenceRoute(rows), { json: true });
+    expect(jsonRows()[0]!.presence.activity).toBe("waiting");
+    expect(jsonRows()[1]!.presence.lastActivity).toBe("standup");
+  });
+
   test("accepts a task whose trim-then-slice output ends in a space", async () => {
     const task = "x".repeat(199) + " ";
     const route = presenceRoute([beat("agent-a", 0.5, { currentTask: `  ${task}tail  ` })]);
