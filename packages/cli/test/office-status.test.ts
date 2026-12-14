@@ -572,6 +572,7 @@ describe("cli#1155 — office status validates the Agent list", () => {
       { name: "NoId", role: "engineer" },
       { id: "", name: "Empty" },
       { id: "agent/one", name: "Slash" },
+      { id: 7, name: "NumId" },
       { id: "agent-held", name: "Held", role: "engineer", status: 7 },
       { id: "agent-agentid", name: "BadAgentId", agentId: 7 },
       { id: "agent-model", name: "BadModel", model: 7 },
