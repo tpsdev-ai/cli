@@ -14,6 +14,7 @@ const cliFlagDefinitions = /** @type {const} */ ({
   dryRun: { type: "boolean", default: false },
   json: { type: "boolean", default: false },
   all: { type: "boolean", default: false },
+  color: { type: "boolean", default: true },
   config: { type: "string" },
   deep: { type: "boolean", default: false },
   summary: { type: "string" },

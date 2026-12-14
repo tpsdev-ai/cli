@@ -24,6 +24,7 @@ export const EXPECTED_CASES: Record<string, string[]> = {
   "presence-flair-contract.test.ts": [
     "real Flair serves a capped task to a signed reader",
     "real Flair rejects an invalid Bearer token on GET /Presence",
+    "real Flair serves an office-board Agent record in text and JSON output",
   ],
   "review-trigger-flair.test.ts": [
     "real Flair stamps a signed non-admin POST and the review loop skips its claimed agent attribution",
