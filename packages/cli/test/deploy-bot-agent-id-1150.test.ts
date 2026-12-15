@@ -27,6 +27,24 @@ for (const [label, script] of SCRIPTS) {
     }
   });
 
+  test(`deploy-bot ${label} escapes every control character of a rejected env id`, () => {
+    const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-"));
+    try {
+      const result = spawnSync(process.execPath, [script], {
+        env: { ...process.env, HOME: home, DEPLOY_BOT_AGENT: "a\u001b[1A\u001b[2K\u0007\u0085\u007f b" },
+        encoding: "utf8",
+        timeout: 20000,
+      });
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(
+        "Invalid agent id from DEPLOY_BOT_AGENT: a\\u{1b}[1A\\u{1b}[2K\\u{7}\\u{85}\\u{7f}\\u{2028}b\n",
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test(`deploy-bot ${label} names the identity file of a rejected id`, () => {
     const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-"));
     try {

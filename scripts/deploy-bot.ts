@@ -20,8 +20,18 @@ function resolveAgentId(): { id: string; source: string } {
   throw new Error("Could not determine agent ID. Set DEPLOY_BOT_AGENT env var.");
 }
 
+// CR and LF print as \r and \n; every other C0 or C1 control character, DEL, U+2028 and U+2029 print as \u{hex}.
 function escapeDiagnosticLine(value: string): string {
-  return value.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === "\r") out += "\\r";
+    else if (ch === "\n") out += "\\n";
+    else if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      out += `\\u{${code.toString(16)}}`;
+    } else out += ch;
+  }
+  return out;
 }
 
 const { id: AGENT_ID, source: AGENT_ID_SOURCE } = resolveAgentId();
