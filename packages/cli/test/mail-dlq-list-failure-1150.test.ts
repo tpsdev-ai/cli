@@ -1,7 +1,7 @@
 /**
- * cli#1150: when `mail check` cannot list dlq/, it reports that once and keeps
- * going: new/ is still promoted, the cur/ lease sweep runs, and automatic GC
- * waits for a later check.
+ * cli#1150: a re-drive directory-read failure after the inbox is set up is
+ * reported once and the check keeps going: new/ is still promoted, the cur/
+ * lease sweep runs, and automatic GC waits for the next successful check.
  */
 import { createPatchShared } from "./helpers/patch-shared.js";
 const patchShared = createPatchShared();
@@ -23,7 +23,9 @@ let oldMail: string | undefined;
 const verifierState = { value: undefined as unknown as ReturnType<typeof spyOn> };
 
 beforeEach(() => {
-  root = fs.mkdtempSync(join(tmpdir(), "dlq-list-"));
+  // The mailbox root carries repeated CR and LF so the diagnostic's escaping is
+  // exercised at its own call site.
+  root = fs.mkdtempSync(join(tmpdir(), "dlq-list-\r\r\n\r\n"));
   oldMail = process.env.TPS_MAIL_DIR;
   process.env.TPS_MAIL_DIR = root;
   patchShared(verifierState, "value", spyOn(FlairClient.prototype, "getAgentForVerification").mockResolvedValue({ id: SENDER, name: SENDER, publicKey: pubkeyFromSeed(seed).toString("base64") }));
@@ -64,6 +66,15 @@ function ageLease(curDir: string, body: string): void {
   fs.writeFileSync(path, JSON.stringify({ ...record, checkedOutAt: new Date(Date.now() - LEASE_TIMEOUT_MS - 60_000).toISOString() }));
 }
 
+/** Replace readdirSync for one directory; every other path uses the real call. */
+function stubReaddir(match: string, replacement: () => unknown): void {
+  const readdir = fs.readdirSync;
+  spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof readdir>) => {
+    if (String(args[0]) === match) return replacement();
+    return (readdir as (...a: Parameters<typeof readdir>) => unknown)(...args);
+  }) as typeof readdir);
+}
+
 /** Both records are promoted by one check, then aged: one for GC, one past its lease. */
 async function seedFixture(): Promise<void> {
   send("acked-old");
@@ -76,22 +87,35 @@ async function seedFixture(): Promise<void> {
   send("fresh-one");
 }
 
-test("checkMessages reports an unlistable dlq/ and still promotes new/, sweeps cur/, and skips GC", async () => {
+test("checkMessages reports a re-drive listing failure, keeps the check going, and resumes GC on the next check", async () => {
   await seedFixture();
   const inbox = getInbox(OWNER);
   const ackedPath = curFileFor(inbox.cur, "acked-old");
-  // A regular file where the dlq/ directory belongs: readdirSync throws ENOTDIR,
-  // which fails for every uid (unlike a mode change). getInbox() re-creates the
-  // mailbox directories on each check, so tolerate its mkdir of that one path;
-  // the listing itself is the real filesystem call.
-  fs.rmSync(inbox.dlq, { recursive: true });
-  fs.writeFileSync(inbox.dlq, "not a directory");
-  const mkdir = fs.mkdirSync;
-  spyOn(fs, "mkdirSync").mockImplementation((...args: Parameters<typeof mkdir>) => {
-    if (String(args[0]) === inbox.dlq) return undefined as unknown as ReturnType<typeof mkdir>;
-    return mkdir(...args);
+
+  // Swap dlq/ for a regular file while the first fresh message is verified:
+  // every mailbox directory already exists at this point, so the real inbox
+  // setup ran before the listing failed.
+  const verifier = verifierState.value;
+  let swapped = false;
+  verifier.mockImplementation((async () => {
+    if (!swapped) {
+      swapped = true;
+      fs.rmSync(inbox.dlq, { recursive: true });
+      fs.writeFileSync(inbox.dlq, "not a directory");
+    }
+    return { id: SENDER, name: SENDER, publicKey: pubkeyFromSeed(seed).toString("base64") };
+  }) as never);
+
+  // The diagnostic restores the directory, so the rest of the check sees a
+  // normal dlq/.
+  let restored = false;
+  const stderr = spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    if (!restored && String(args[0]).startsWith("[mail] could not list dlq/ for re-drive:")) {
+      restored = true;
+      fs.rmSync(inbox.dlq, { force: true });
+      fs.mkdirSync(inbox.dlq);
+    }
   });
-  const stderr = spyOn(console, "error").mockImplementation(() => {});
 
   const delivered = await checkMessages(OWNER);
 
@@ -103,14 +127,19 @@ test("checkMessages reports an unlistable dlq/ and still promotes new/, sweeps c
   expect(delivered.find((m) => m.body === "lease-expired")!.redelivered?.reason).toBe("lease-expired");
   // No automatic GC: the acknowledged record old enough for GC is still there.
   expect(fs.existsSync(ackedPath)).toBe(true);
-  // Exactly one diagnostic line, naming dlq/, as one physical line.
+  // Exactly one diagnostic line, naming the escaped dlq/ path, as one physical line.
   expect(stderr.mock.calls).toHaveLength(1);
   expect(stderr.mock.calls[0]).toHaveLength(1);
   const line = String(stderr.mock.calls[0]![0]);
   expect(line).toContain("[mail] could not list dlq/ for re-drive:");
   expect(line).toContain("ENOTDIR");
+  expect(line).toContain(inbox.dlq.replace(/\r/g, "\\r").replace(/\n/g, "\\n"));
   expect(line.includes("\r")).toBe(false);
   expect(line.includes("\n")).toBe(false);
+
+  // A later check on the SAME mailbox with a listable dlq/ resumes GC.
+  await checkMessages(OWNER);
+  expect(fs.existsSync(ackedPath)).toBe(false);
 });
 
 test("the same check with a listable dlq/ runs automatic GC", async () => {
@@ -124,4 +153,23 @@ test("the same check with a listable dlq/ runs automatic GC", async () => {
   expect(delivered.map((m) => m.body).sort()).toEqual(["fresh-one", "lease-expired"]);
   expect(fs.existsSync(ackedPath)).toBe(false);
   expect(stderr.mock.calls).toHaveLength(0);
+});
+
+test("an exception after a successful dlq/ read rejects the check", async () => {
+  const inbox = getInbox(OWNER);
+  stubReaddir(inbox.dlq, () => [{ name: "entry.json", isFile() { throw new Error("post-read boom"); } }]);
+  await expect(checkMessages(OWNER)).rejects.toThrow("post-read boom");
+});
+
+test("a new/ listing failure rejects the check", async () => {
+  const inbox = getInbox(OWNER);
+  stubReaddir(inbox.fresh, () => { throw new Error("EACCES: not permitted, scandir new"); });
+  await expect(checkMessages(OWNER)).rejects.toThrow("EACCES");
+});
+
+test("a cur/ listing failure rejects the check", async () => {
+  const inbox = getInbox(OWNER);
+  spyOn(console, "warn").mockImplementation(() => {});
+  stubReaddir(inbox.cur, () => { throw new Error("EACCES: not permitted, scandir cur"); });
+  await expect(checkMessages(OWNER)).rejects.toThrow("EACCES");
 });
