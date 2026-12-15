@@ -64,6 +64,7 @@ const bold   = (t: string, nc: boolean) => esc(1,  t, nc);
 const green  = (t: string, nc: boolean) => esc(32, t, nc);
 const yellow = (t: string, nc: boolean) => esc(33, t, nc);
 const cyan   = (t: string, nc: boolean) => esc(36, t, nc);
+const magenta = (t: string, nc: boolean) => esc(35, t, nc);
 const dim    = (t: string, nc: boolean) => esc(2,  t, nc);
 
 /**
@@ -77,6 +78,28 @@ function presenceDot(status: PresenceRecord["presenceStatus"], nc: boolean): str
     case "idle": return yellow("◐", nc);
     case "offline": return dim("○", nc);
   }
+}
+
+/**
+ * The mark for a WAITING row: a fresh `waiting` activity means the agent waits
+ * on a person. Magenta diamond with colour; the word WAITING without it, so
+ * the state survives `--no-color`.
+ */
+function waitingMark(nc: boolean): string {
+  return nc ? "WAITING" : magenta("◆", nc);
+}
+
+/**
+ * The mark and separator occupy eight visible characters in the header and
+ * each agent row. The remaining columns use minimum widths.
+ */
+const MARK_WIDTH = "WAITING".length;
+
+/** A mark padded to the mark column and its separator, counting visible characters only. */
+function markCell(mark: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate — skip the SGR styling when measuring
+  const width = mark.replace(/\x1b\[[0-9;]*m/g, "").length;
+  return mark + " ".repeat(Math.max(1, MARK_WIDTH + 1 - width));
 }
 
 /**
@@ -226,6 +249,16 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   const isDeactivated = (ag: FlairAgent): boolean => ag.status !== undefined && ag.status !== "active";
   const rows = opts.all ? agents : agents.filter((ag) => !isDeactivated(ag) && ag.kind !== "human");
 
+  // A row waits while its Presence activity is `waiting` and still fresh. A
+  // stale waiting activity is an ordinary row and keeps its order among the other ordinary rows.
+  const idOf = (ag: FlairAgent): string => ag.id ?? ag.agentId ?? "?";
+  const isWaiting = (ag: FlairAgent): boolean => {
+    const rec = presenceByAgent.get(idOf(ag));
+    return rec !== undefined && rec.activity === "waiting" && rec.activityFresh;
+  };
+  // WAITING rows lead the board; each group keeps the Agent list order.
+  const orderedRows = [...rows.filter(isWaiting), ...rows.filter((ag) => !isWaiting(ag))];
+
   const lastSeenText = (id: string): string => {
     if (state === "unavailable") return "unavailable";
     const rec = presenceByAgent.get(id);
@@ -248,11 +281,12 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
 
   // JSON output
   if (opts.json) {
-    const out = rows.map(ag => {
-      const id = ag.id ?? ag.agentId ?? "?";
+    const out = orderedRows.map(ag => {
+      const id = idOf(ag);
       const rec = presenceByAgent.get(id);
       return {
         id, name: ag.name, role: ag.role, model: ag.model, status: ag.status,
+        waiting: isWaiting(ag),
         runtime: rec?.runtime ?? null,
         presence: rec ?? null,
         lastSeen: lastSeenText(id),
@@ -275,7 +309,7 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
   console.log(`${bold("⚒️  TPS Office", nc)}  ${dim(now, nc)}`);
   console.log(dim("─".repeat(74), nc));
   console.log(
-    dim(`  ${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
+    dim(`${markCell("")}${"AGENT".padEnd(12)} ${"ROLE".padEnd(26)} ${"RUNTIME".padEnd(18)} ${"LAST SEEN".padEnd(28)} ACTIVITY`, nc)
   );
   console.log(dim("─".repeat(74), nc));
 
@@ -283,18 +317,19 @@ export async function runOfficeStatus(opts: OfficeStatusOpts): Promise<void> {
     console.log(`${dim("?", nc)} ${dim("Agent list unavailable", nc)}`);
   }
 
-  for (const ag of rows) {
-    const id   = ag.id ?? ag.agentId ?? "?";
+  for (const ag of orderedRows) {
+    const id   = idOf(ag);
     const name = visibleControls(ag.name ?? id).padEnd(12);
     const role = visibleControls(ag.role ?? "?").padEnd(26);
     const rec  = presenceByAgent.get(id);
     const runtime = visibleControls(rec?.runtime ?? "—").padEnd(18);
     const lastSeen = visibleControls(lastSeenText(id));
     const doing = visibleControls(doingText(id) ?? "—");
-    const dot  = state === "unavailable" ? dim("?", nc) : rec ? presenceDot(rec.presenceStatus, nc) : dim("·", nc);
-    const doingColored = state !== "unavailable" && rec?.currentTask ? cyan(doing, nc) : dim(doing, nc);
+    const waiting = isWaiting(ag);
+    const dot  = state === "unavailable" ? dim("?", nc) : waiting ? waitingMark(nc) : rec ? presenceDot(rec.presenceStatus, nc) : dim("·", nc);
+    const doingColored = waiting ? magenta(doing, nc) : state !== "unavailable" && rec?.currentTask ? cyan(doing, nc) : dim(doing, nc);
 
-    console.log(`${dot} ${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
+    console.log(`${markCell(dot)}${cyan(name, nc)} ${role} ${dim(runtime, nc)} ${lastSeen.padEnd(28)} ${doingColored}`);
 
     // Sub-lines: git + cursor
     const git = gitBranchStatus(ag.workspace);

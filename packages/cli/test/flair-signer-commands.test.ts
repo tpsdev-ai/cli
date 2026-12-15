@@ -201,7 +201,7 @@ describe("cli#622 — runDashboard reads the Presence roster", () => {
 
   test("a roster with an unknown activity and an unknown last activity renders every row, and JSON serves both values", async () => {
     const rows = [
-      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-a", 0.5, { activity: "juggling" }),
       beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
     ];
     const out = await dashboard(presenceRoute(rows));
@@ -212,7 +212,7 @@ describe("cli#622 — runDashboard reads the Presence roster", () => {
     stub?.stop();
     logs.length = 0;
     await dashboard(presenceRoute(rows), { json: true });
-    expect(jsonRows()[0]!.presence.activity).toBe("waiting");
+    expect(jsonRows()[0]!.presence.activity).toBe("juggling");
     expect(jsonRows()[1]!.presence.lastActivity).toBe("standup");
   });
 

@@ -52,7 +52,7 @@
 /** Flair's derived presence status (resources/Presence.ts derivePresenceStatus). */
 export type PresenceStatus = "active" | "idle" | "offline";
 /** Flair's activity vocabulary (resources/Presence.ts VALID_ACTIVITIES). The reader also accepts values outside it. */
-export type PresenceActivity = "coding" | "reviewing" | "planning" | "debugging" | "idle";
+export type PresenceActivity = "coding" | "reviewing" | "planning" | "debugging" | "idle" | "waiting";
 
 const PRESENCE_STATUSES: ReadonlySet<string> = new Set<PresenceStatus>(["active", "idle", "offline"]);
 /** Flair caps a current task at this many characters (CURRENT_TASK_MAX_LENGTH). */
