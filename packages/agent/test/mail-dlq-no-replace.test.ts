@@ -288,3 +288,87 @@ test("(i) a 210-byte record name is kept", async () => {
   expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(bytes);
   expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toContain("class: unresolvable-principal");
 }, 30_000);
+
+test("(j) a 211-byte multibyte record name is published under a fresh name", async () => {
+  const box = getInbox(TO);
+  const file = `界${"m".repeat(203)}.json`;
+  expect(Buffer.byteLength(file)).toBe(211);
+  const bytes = plantUnknown(file, "multibyte-j");
+  await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+
+  expect(existsSync(join(box.fresh, file))).toBe(false);
+  const names = dlqJson(box.dlq);
+  expect(names).toHaveLength(1);
+  expect(names[0].startsWith("new-")).toBe(true);
+  expect(readFileSync(join(box.dlq, names[0]), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${names[0]}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);
+
+test("(k) a record-only occupant in dlq/ keeps the incoming record under a fresh name", async () => {
+  const box = getInbox(TO);
+  const file = "m1.json";
+  const occupant = "occupant record\n";
+  writeFileSync(join(box.dlq, file), occupant);
+  const bytes = plantUnknown(file, "occupant-k");
+  await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(occupant);
+  expect(existsSync(join(box.dlq, `${file}.reason`))).toBe(false);
+  expect(existsSync(join(box.fresh, file))).toBe(false);
+  const names = dlqJson(box.dlq).filter((name) => name !== file);
+  expect(names).toHaveLength(1);
+  expect(names[0].startsWith("new-")).toBe(true);
+  expect(readFileSync(join(box.dlq, names[0]), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${names[0]}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);
+
+test("(l) a reason-only occupant in dlq/ keeps the incoming record under a fresh name", async () => {
+  const box = getInbox(TO);
+  const file = "m1.json";
+  const occupantReason = "class: invalid\noccupant reason\n";
+  writeFileSync(join(box.dlq, `${file}.reason`), occupantReason);
+  const bytes = plantUnknown(file, "occupant-l");
+  await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+
+  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toBe(occupantReason);
+  expect(existsSync(join(box.dlq, file))).toBe(false);
+  expect(existsSync(join(box.fresh, file))).toBe(false);
+  const names = dlqJson(box.dlq);
+  expect(names).toHaveLength(1);
+  expect(names[0].startsWith("new-")).toBe(true);
+  expect(readFileSync(join(box.dlq, names[0]), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${names[0]}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);
+
+test("(m) a pending link collision defers with a storage error under the mailbox lock", async () => {
+  const box = getInbox(TO);
+  const file = "m1.json";
+  writeFileSync(join(box.cur, file), "{}");
+  mailboxReplayStore(box.root).beginPlacement("pending-m", file, join(box.cur, file));
+  const occupant = "occupant record\n";
+  const ownerPath = join(mailLockPath(realpathSync(box.root)), "owner.json");
+  const realLink = fs.linkSync;
+  const dlqPrefix = join(realpathSync(box.root), "dlq") + "/";
+  let planted = false;
+  let lockPid: unknown;
+  const linkSpy = spyOn(fs, "linkSync").mockImplementation(((from: fs.PathLike, to: fs.PathLike) => {
+    if (!planted && String(to).startsWith(dlqPrefix)) {
+      planted = true;
+      lockPid = JSON.parse(readFileSync(ownerPath, "utf-8")).pid;
+      fs.writeFileSync(String(to), occupant);
+    }
+    return realLink(from, to);
+  }) as typeof fs.linkSync);
+  let result: Awaited<ReturnType<MailClient["deliverNext"]>>;
+  try {
+    result = await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+  } finally { linkSpy.mockRestore(); }
+
+  expect(planted).toBe(true);
+  expect(lockPid).toBe(process.pid);
+  expect(result).toEqual({ status: "deferred", reason: "storage-error", detail: expect.any(String), file });
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(occupant);
+  expect(readFileSync(join(box.cur, file), "utf-8")).toBe("{}");
+  expect(mailboxReplayStore(box.root).placementState(file)).not.toBeNull();
+  expect(existsSync(join(box.dlq, `${file}.reason`))).toBe(false);
+}, 30_000);

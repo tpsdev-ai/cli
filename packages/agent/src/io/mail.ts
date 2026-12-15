@@ -211,6 +211,7 @@ const DLQ_NAME_ATTEMPTS = 8;
  * The longest record name `publishToDlq` keeps, in bytes. It leaves room for
  * `.reason` and the 45-byte promotion scratch suffix of the CLI's dlq re-drive,
  * the same bound as `collisionFreeDlqName` in packages/cli/src/utils/mail.ts.
+ * It applies only when the source and `dlq/` are different directories.
  */
 const DLQ_KEPT_NAME_MAX_BYTES = 210;
 
@@ -227,7 +228,8 @@ function sameDirectory(a: string, b: string): boolean {
  * the record is hard-linked in, so neither replaces an existing file. The
  * record's own name is tried first when it is at most DLQ_KEPT_NAME_MAX_BYTES
  * bytes, and a fresh name when it is longer or when that name or its reason
- * name is taken; a collision at the link step throws. When the link or the
+ * name is taken; this name selection applies only when the source and `dlq/`
+ * are different directories. A collision at the link step throws. When the link or the
  * source unlink fails, removal of what this call created is attempted; cleanup
  * is best effort and may leave an entry behind. When the source directory and
  * `dlqDir` are one directory, the record stays in place.
