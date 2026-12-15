@@ -92,7 +92,7 @@ const AGENT_LIST = [
  */
 async function status(
   answer: FlairRoutes,
-  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: Array<Record<string, unknown>>; afterAgentRead?: (keyPath: string) => void } = {},
+  opts: { json?: boolean; all?: boolean; noColor?: boolean; agents?: unknown; afterAgentRead?: (keyPath: string) => void } = {},
 ): Promise<string> {
   stub.stop();
   output.length = 0;
@@ -482,11 +482,143 @@ describe("cli#1153 — office status argument parsing", () => {
       expect(every.status).toBe(0);
       expect(every.stdout).toContain("agent-a");
       expect(every.stdout).toContain("agent-b");
+
+      const json = await run(["office", "status", "--json"]);
+      expect(json.status).toBe(0);
+      expect(json.stdout).not.toContain("\x1b");
+      expect((JSON.parse(json.stdout) as { agents: Array<{ id: string }> }).agents.map((agent) => agent.id)).toEqual(["agent-a"]);
+
+      const plainJson = await run(["office", "status", "--json", "--no-color"]);
+      expect(plainJson.status).toBe(0);
+      expect(plainJson.stdout).not.toContain("\x1b");
+      expect((JSON.parse(plainJson.stdout) as { agents: Array<{ id: string }> }).agents.map((agent) => agent.id)).toEqual(["agent-a"]);
     } finally {
       server.stop(true);
       rmSync(home, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("office status emits ANSI colour and office status --no-color removes it", async () => {
+    const home = mkdtempSync(join(tmpdir(), "cli1155-color-"));
+    writeKeyFile(join(home, ".tps", "identity"), "viewer-a", SEED);
+    const server = Bun.serve({
+      port: 0,
+      fetch: stubFlairHandler({ [VIEWER]: SEED }, (req, url) => {
+        if (req.method !== "GET") return undefined;
+        if (url.pathname === "/Agent/") return Response.json(PARSED_AGENTS);
+        if (url.pathname === "/Presence") return Response.json([]);
+        return undefined;
+      }),
+    });
+    // office-status writes ANSI itself and does not consult the TTY, so a child
+    // process captures colour without forcing FORCE_COLOR.
+    const run = async (args: string[]) => {
+      const proc = Bun.spawn(["bun", TPS_BIN, ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          HOME: home,
+          TPS_AGENT_ID: "viewer-a",
+          TPS_REPO: "",
+          FLAIR_URL: `http://127.0.0.1:${server.port}`,
+        },
+      });
+      const [stdout, , exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { stdout, status: exitCode };
+    };
+    try {
+      const coloured = await run(["office", "status"]);
+      expect(coloured.status).toBe(0);
+      expect(coloured.stdout).toContain("\x1b");
+
+      const plain = await run(["office", "status", "--no-color"]);
+      expect(plain.status).toBe(0);
+      expect(plain.stdout).not.toContain("\x1b");
+      expect(plain.stdout).toContain("agent-a");
+
+      const repeated = await run(["office", "status", "--no-color", "--no-color"]);
+      expect(repeated.status).toBe(0);
+      expect(repeated.stdout).not.toContain("\x1b");
+    } finally {
+      server.stop(true);
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 120_000);
+});
+
+/**
+ * cli#1155 — the board validates the Agent list before it renders rows: an
+ * array keeps only object entries whose `id` is a non-empty string without
+ * "/" and whose optional string fields (agentId, name, role, model, kind,
+ * workspace) are each absent, null or a string; `status` is absent, null or a
+ * string. A body that decoded as JSON but is not an array renders the Agent
+ * list as unavailable in the table and adds `agentListUnavailable: true` to
+ * the JSON.
+ */
+describe("cli#1155 — office status validates the Agent list", () => {
+  const questionRows = (out: string) => out.split("\n").filter((line) => line.trimStart().startsWith("?"));
+
+  test("an array keeps object entries whose id is a non-empty string without \"/\", refusing an empty id or one with \"/\", and whose optional string fields (agentId, name, role, model, kind, workspace) are each absent, null or a string and whose status is absent, null or a string", async () => {
+    const agents = [
+      { id: "agent-valid", name: "Valid", role: "engineer", kind: "agent", status: "active" },
+      { id: "agent-null", name: "Nullish", role: null, kind: null, status: "active" },
+      "agent-string",
+      null,
+      { name: "NoId", role: "engineer" },
+      { id: "", name: "Empty" },
+      { id: "agent/one", name: "Slash" },
+      { id: 7, name: "NumId" },
+      { id: "agent-held", name: "Held", role: "engineer", status: 7 },
+      { id: "agent-agentid", name: "BadAgentId", agentId: 7 },
+      { id: "agent-model", name: "BadModel", model: 7 },
+      { id: "agent-kind", name: "BadKind", kind: 7 },
+      { id: "agent-workspace", name: "BadWorkspace", workspace: 7 },
+      { id: "agent-badname", name: 7 },
+      { id: "agent-badrole", name: "BadRole", role: 7 },
+    ];
+    const dataRows = (out: string) => out.split("\n").filter((line) => /^[●◐○·?] /.test(line));
+    const names = (out: string) => dataRows(out).map((line) => line.slice(2, 14).trim());
+
+    const live = await status(presenceRoute([]), { agents });
+    expect(names(live)).toEqual(["Valid", "Nullish"]);
+
+    const every = await status(presenceRoute([]), { agents, all: true });
+    expect(names(every)).toEqual(["Valid", "Nullish"]);
+
+    const liveJson = JSON.parse(await status(presenceRoute([]), { agents, json: true }));
+    expect(liveJson.agents.map((agent: { id: string }) => agent.id)).toEqual(["agent-valid", "agent-null"]);
+
+    const everyJson = JSON.parse(await status(presenceRoute([]), { agents, json: true, all: true }));
+    expect(everyJson.agents.map((agent: { id: string }) => agent.id)).toEqual(["agent-valid", "agent-null"]);
+
+    const liveNull = liveJson.agents.find((agent: { id: string }) => agent.id === "agent-null") as Record<string, unknown>;
+    expect("role" in liveNull).toBe(false);
+    expect("kind" in liveNull).toBe(false);
+    const everyNull = everyJson.agents.find((agent: { id: string }) => agent.id === "agent-null") as Record<string, unknown>;
+    expect("role" in everyNull).toBe(false);
+    expect("kind" in everyNull).toBe(false);
+  });
+
+  test("a non-array Agent body renders the Agent list as unavailable", async () => {
+    const out = await status(presenceRoute([]), { agents: { agents: [] } });
+    expect(out).toContain("Agent list unavailable");
+    expect(questionRows(out)).toHaveLength(1);
+  });
+
+  test("a non-array Agent body and a valid empty list give different JSON, and only the first carries agentListUnavailable", async () => {
+    const unavailable = JSON.parse(await status(presenceRoute([]), { agents: { agents: [] }, json: true }));
+    const empty = JSON.parse(await status(presenceRoute([]), { agents: [], json: true }));
+    expect(unavailable.agents).toEqual([]);
+    expect(empty.agents).toEqual([]);
+    expect(unavailable.agentListUnavailable).toBe(true);
+    expect("agentListUnavailable" in empty).toBe(false);
+    expect(unavailable).not.toEqual(empty);
+  });
 });
 
 /**
