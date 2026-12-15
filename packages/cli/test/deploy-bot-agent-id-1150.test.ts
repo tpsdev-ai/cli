@@ -47,4 +47,51 @@ for (const [label, script] of SCRIPTS) {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test(`deploy-bot ${label} keeps a rejected identity-file id on one stderr line, path included`, () => {
+    // CR and LF in the HOME directory name put them in the identity file path.
+    const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-\r\n-"));
+    try {
+      const identityFile = join(home, ".tps", "identity", "agent.json");
+      mkdirSync(join(home, ".tps", "identity"), { recursive: true });
+      writeFileSync(identityFile, JSON.stringify({ id: "a\nb\rc" }));
+      const env = { ...process.env, HOME: home, DEPLOY_BOT_HOST_AGENT: "host-a" };
+      delete env.DEPLOY_BOT_AGENT;
+      const result = spawnSync(process.execPath, [script], {
+        env,
+        encoding: "utf8",
+        timeout: 20000,
+      });
+      const escapedFile = identityFile.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+      expect(escapedFile).not.toBe(identityFile);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(`Invalid agent id from ${escapedFile}: a\\nb\\rc\n`);
+      expect(existsSync(join(home, ".tps", "mail"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test(`deploy-bot ${label} accepts a valid id from the identity file`, () => {
+    const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-"));
+    try {
+      mkdirSync(join(home, ".tps", "identity"), { recursive: true });
+      writeFileSync(join(home, ".tps", "identity", "agent.json"), JSON.stringify({ id: "a-b" }));
+      const env = { ...process.env, HOME: home, DEPLOY_BOT_HOST_AGENT: "host-a" };
+      delete env.DEPLOY_BOT_AGENT;
+      // Importing runs the id check; the polling loop starts only when the script is the entry point.
+      const result = spawnSync(
+        process.execPath,
+        ["-e", `await import(${JSON.stringify(script)}); console.log("deploy-bot-imported");`],
+        { env, encoding: "utf8", timeout: 20000 },
+      );
+      expect(result.status).toBe(0);
+      expect(result.stdout).toBe("deploy-bot-imported\n");
+      expect(result.stderr).toBe("");
+      expect(existsSync(join(home, ".tps", "mail"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 }

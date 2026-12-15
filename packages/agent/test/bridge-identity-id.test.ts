@@ -12,7 +12,7 @@ for (const id of ["-a", "a-", "a--b"]) {
   test(`configureBridgeIdentity refuses ${JSON.stringify(id)}`, () => {
     const root = scratch();
     try {
-      expect(() => configureBridgeIdentity(root, "openclaw", id)).toThrow("Invalid bridge principal id");
+      expect(() => configureBridgeIdentity(root, "openclaw", id)).toThrow(/^Invalid bridge principal id$/);
       expect(readdirSync(root)).not.toContain(".bridge-principals");
     } finally {
       rmSync(root, { recursive: true, force: true });
