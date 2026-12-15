@@ -91,6 +91,45 @@ for (const [label, script] of SCRIPTS) {
     }
   });
 
+  test(`deploy-bot ${label} escapes the complete control set in a rejected identity-file id and its path`, () => {
+    // Every C0 and C1 control character, DEL, U+2028 and U+2029, listed here rather than derived from the
+    // script's ranges. A directory name cannot hold NUL, so the path carries the same set without it.
+    const controls = [
+      ...Array.from({ length: 0x20 }, (_, i) => i),
+      ...Array.from({ length: 0x21 }, (_, i) => 0x7f + i),
+      0x2028,
+      0x2029,
+    ];
+    const pathControls = controls.filter((code) => code !== 0);
+    const text = (codes: number[]) => codes.map((code) => String.fromCodePoint(code)).join("");
+    const escapeOne = (code: number) =>
+      code === 0x0d ? "\\r" : code === 0x0a ? "\\n" : `\\u{${code.toString(16)}}`;
+    const home = mkdtempSync(join(tmpdir(), `deploy-bot-id-${text(pathControls)}-`));
+    try {
+      const identityFile = join(home, ".tps", "identity", "agent.json");
+      mkdirSync(join(home, ".tps", "identity"), { recursive: true });
+      writeFileSync(identityFile, JSON.stringify({ id: `a${text(controls)}b` }));
+      const env = { ...process.env, HOME: home, DEPLOY_BOT_HOST_AGENT: "host-a" };
+      delete env.DEPLOY_BOT_AGENT;
+      const result = spawnSync(process.execPath, [script], {
+        env,
+        encoding: "utf8",
+        timeout: 20000,
+      });
+      const escapedFile = Array.from(identityFile, (ch) => {
+        const code = ch.codePointAt(0) ?? 0;
+        return pathControls.includes(code) ? escapeOne(code) : ch;
+      }).join("");
+      expect(escapedFile).not.toBe(identityFile);
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(`Invalid agent id from ${escapedFile}: a${controls.map(escapeOne).join("")}b\n`);
+      expect(existsSync(join(home, ".tps", "mail"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test(`deploy-bot ${label} accepts a valid id from the identity file`, () => {
     const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-"));
     try {
