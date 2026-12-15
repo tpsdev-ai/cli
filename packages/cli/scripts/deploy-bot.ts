@@ -20,9 +20,13 @@ function resolveAgentId(): { id: string; source: string } {
   throw new Error("Could not determine agent ID. Set DEPLOY_BOT_AGENT env var.");
 }
 
+function escapeDiagnosticLine(value: string): string {
+  return value.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+}
+
 const { id: AGENT_ID, source: AGENT_ID_SOURCE } = resolveAgentId();
 if (!isValidAgentId(AGENT_ID)) {
-  console.error(`Invalid agent id from ${AGENT_ID_SOURCE}: ${AGENT_ID}`);
+  console.error(`Invalid agent id from ${escapeDiagnosticLine(AGENT_ID_SOURCE)}: ${escapeDiagnosticLine(AGENT_ID)}`);
   process.exit(1);
 }
 const TPS_DIR = process.env.DEPLOY_BOT_TPS_DIR ?? join(HOME, "tps");

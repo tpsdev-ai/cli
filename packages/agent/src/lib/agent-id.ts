@@ -1,9 +1,10 @@
 const AGENT_ID_CHARS = /^[A-Za-z0-9_-]+$/;
 
 /**
- * The one agent id shape: 1-64 characters of `[A-Za-z0-9_-]`, with no leading
- * or trailing `-` and no `--`. This is the rule the mail store applies to a
- * recipient id (cli#1150).
+ * The agent id rule shared by CLI mail validation (`utils/mail.ts`
+ * assertValidAgentId), bridge principal files and the deploy-bot scripts:
+ * 1-64 characters of `[A-Za-z0-9_-]`, with no leading or trailing `-` and no
+ * `--` (cli#1150).
  */
 export function isValidAgentId(id: string): boolean {
   return (

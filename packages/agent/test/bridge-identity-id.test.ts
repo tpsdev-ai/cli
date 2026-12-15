@@ -26,7 +26,13 @@ test("bridgePrincipalIds refuses a principal file whose id has a double hyphen",
     const dir = join(root, ".bridge-principals");
     mkdirSync(dir);
     writeFileSync(join(dir, "bad.json"), JSON.stringify({ id: "a--b" }));
-    expect(() => bridgePrincipalIds(root)).toThrow("Invalid bridge principal configuration in");
+    let message = "";
+    try {
+      bridgePrincipalIds(root);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe(`Invalid bridge principal configuration in ${join(dir, "bad.json")}`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
