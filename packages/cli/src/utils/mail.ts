@@ -2009,8 +2009,8 @@ function escapeDiagnosticLine(text: string): string {
  * Re-drive dlq/ entries whose sidecar class is RETRYABLE through promote().
  * Returns every successful promote() result from the pass, including successes
  * before and after a throwing entry. Throws from individual promotions are logged.
- * When any re-drive entry throws or the dlq/ listing fails in a check, that
- * check runs no automatic GC.
+ * When any re-drive entry throws or the re-drive listing of dlq/ fails in a
+ * check, that check runs no automatic GC.
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
   return (await redriveRetryableImpl(agent, dlqDir, verify)).promoted;
@@ -2395,9 +2395,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // When any promotion or re-drive entry throws, or the dlq/ listing fails, in
-  // a check, that check runs no automatic GC, matching GC deferral on a
-  // propagated throw.
+  // When any promotion or re-drive entry throws, or the re-drive listing of
+  // dlq/ fails, in a check, that check runs no automatic GC, matching GC
+  // deferral on a propagated throw.
   if (!redrive.threw && !freshThrew) {
     try { gcMessages(agent); } catch { /* never block delivery */ }
   }

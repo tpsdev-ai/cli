@@ -1,7 +1,7 @@
 /**
  * cli#1150: a re-drive directory-read failure after the inbox is set up is
  * reported once and the check keeps going: new/ is still promoted, the cur/
- * lease sweep runs, and automatic GC waits for the next successful check.
+ * lease sweep runs, and automatic GC is skipped for that check.
  */
 import { createPatchShared } from "./helpers/patch-shared.js";
 const patchShared = createPatchShared();
@@ -155,19 +155,19 @@ test("the same check with a listable dlq/ runs automatic GC", async () => {
   expect(stderr.mock.calls).toHaveLength(0);
 });
 
-test("an exception after a successful dlq/ read rejects the check", async () => {
+test("a throwing Dirent.isFile() after a successful dlq/ read rejects the check", async () => {
   const inbox = getInbox(OWNER);
   stubReaddir(inbox.dlq, () => [{ name: "entry.json", isFile() { throw new Error("post-read boom"); } }]);
   await expect(checkMessages(OWNER)).rejects.toThrow("post-read boom");
 });
 
-test("a new/ listing failure rejects the check", async () => {
+test("a new/ listing failure during fresh promotion rejects the check", async () => {
   const inbox = getInbox(OWNER);
   stubReaddir(inbox.fresh, () => { throw new Error("EACCES: not permitted, scandir new"); });
   await expect(checkMessages(OWNER)).rejects.toThrow("EACCES");
 });
 
-test("a cur/ listing failure rejects the check", async () => {
+test("a cur/ listing failure during the lease sweep rejects the check", async () => {
   const inbox = getInbox(OWNER);
   spyOn(console, "warn").mockImplementation(() => {});
   stubReaddir(inbox.cur, () => { throw new Error("EACCES: not permitted, scandir cur"); });
