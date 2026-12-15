@@ -1,1 +1,1 @@
-- **A failed dead-letter move now prints its diagnostic on one line.** CR and LF in the file name and the error text are escaped, as the re-drive and promotion diagnostics already are.
+- **The CLI's `[mail] failed to dead-letter` diagnostic now prints on one line.** It escapes CR and LF in the file name and the error text.

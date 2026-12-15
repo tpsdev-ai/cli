@@ -1221,9 +1221,9 @@ export function sendMessage(to: string, body: string, from?: string, relayDelive
 // verification is exactly how it rotted (the shipped verifier was dead because
 // the only live caller passed two arguments and the client was the third).
 //
-// Reject classes: RETRYABLE_REJECT_CLASSES holds the ones a later check re-drives
-// (see its doc comment); every other class is terminal. All rejections
-// dead-letter to dlq/ with a `<file>.reason` sidecar —
+// Reject classes: RETRYABLE_REJECT_CLASSES holds the classes the dlq/ re-drive
+// pass retries (see its doc comment); that pass skips every other class.
+// Rejections moved to dlq/ use a `<file>.reason` sidecar —
 // ONE convention (the CLI used to write `.reject`, which the daily surfacing
 // never saw).
 //
@@ -1249,16 +1249,16 @@ export type PromoteRejectClass =
   | "inbox-full";
 
 /**
- * Reject classes a later check will re-drive:
- * - `verify-unavailable`: a Flair outage stopped verification.
- * - `storage-unavailable`: a transient disk/write fault during promotion.
- * - `busy`: this attempt stopped before delivery finished, for example on a
- *   held or failed mailbox or relay lock, or a record that changed during
- *   delivery.
+ * Reject classes the dlq/ re-drive pass retries:
+ * - `verify-unavailable`: verification could not complete, for example during
+ *   an outage or while a key is pending.
+ * - `storage-unavailable`: promotion encountered a storage, replay-history or
+ *   placement-recovery failure.
+ * - `busy`: the attempt could not proceed, for example because of mailbox lock
+ *   failure, mailbox or relay lock contention, or a changed record.
  * - `inbox-full`: the recipient's inbox is at capacity.
- * These are quarantined rather than dropped, and the next `mail check`
- * re-drives them until the fault clears. Every class not in this set is
- * terminal and is never retried.
+ * These classes make a `dlq/` record eligible for automatic re-drive when its
+ * reason sidecar is readable. The re-drive pass skips other classes.
  */
 // Exported so the no-downgrade drill can assert membership DIRECTLY: the pin is
 // that `unresolvable-principal` is absent here (i.e. it can never be re-driven),
@@ -2302,9 +2302,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     if (result.ok) messages.push(result.message);
   }
 
-  // 2. Self-heal: re-drive quarantined entries whose class is in
-  //    RETRYABLE_REJECT_CLASSES. Every other reject class is terminal and is
-  //    NOT retried.
+  // 2. Self-heal: re-drive dlq/ entries whose readable sidecar names a class in
+  //    RETRYABLE_REJECT_CLASSES. This pass skips every other class.
   const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify);
   for (const result of redrive.promoted) messages.push(result.message);
 
