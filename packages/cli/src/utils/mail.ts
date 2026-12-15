@@ -1252,8 +1252,9 @@ export type PromoteRejectClass =
  * Reject classes a later check will re-drive:
  * - `verify-unavailable`: a Flair outage stopped verification.
  * - `storage-unavailable`: a transient disk/write fault during promotion.
- * - `busy`: contention or a concurrent change kept delivery from completing
- *   this time.
+ * - `busy`: this attempt stopped before delivery finished, for example on a
+ *   held or failed mailbox or relay lock, or a record that changed during
+ *   delivery.
  * - `inbox-full`: the recipient's inbox is at capacity.
  * These are quarantined rather than dropped, and the next `mail check`
  * re-drives them until the fault clears. Every class not in this set is
