@@ -690,14 +690,12 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
     beat(id, 0.5, task === undefined ? { activity: "waiting" } : { activity: "waiting", currentTask: task });
   // biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate — strip SGR styling to read the leading mark
   const unstyled = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
-  /** Every data row of `out`, styling stripped, in board order. */
+  // These fixtures use short agent names and an available Agent list. Collect lines beginning with a
+  // board mark and read the twelve-character name field after stripping styling.
   const dataRows = (out: string): string[] =>
     lines(out).map(unstyled).filter((line) => /^(?:WAITING |[●◐○·?◆])/.test(line));
-  /** The name on a data row: the 12-character column after the 8-character mark cell. */
   const nameOf = (line: string): string => line.slice(8, 20).trim();
-  /** The name on every data row of `out`, in board order. */
   const rowNames = (out: string): string[] => dataRows(out).map(nameOf);
-  /** The name on every data row of `out` that carries a waiting mark, in board order. */
   const markedNames = (out: string): string[] =>
     dataRows(out).filter((line) => line.startsWith("WAITING ") || line.startsWith("◆")).map(nameOf);
 
@@ -983,6 +981,10 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
       expect(markedNames(coloured)).toEqual(expected.marked);
       expect(rowNames(coloured)).toEqual(expected.rows);
       if (c.shows) expect(lineOf(coloured, c.shows.name)).toContain(c.shows.text);
+      for (const name of expected.marked) {
+        expect(lineOf(plain, name).startsWith("WAITING ")).toBe(true);
+        expect(lineOf(coloured, name).startsWith("\x1b[35m◆\x1b[0m ")).toBe(true);
+      }
 
       const rawJson = await status(presenceRoute(c.rows()), { ...opts, json: true });
       const parsed = jsonOut(rawJson) as { agents: Array<{ id: string; name: string; waiting: boolean; doing: string | null }> };
