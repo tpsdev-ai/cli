@@ -262,3 +262,29 @@ test("(g) a failed source unlink withdraws the published entry; a retry publishe
   expect(dlqJson(box.dlq)).toEqual(["m1.json"]);
   expect(existsSync(source)).toBe(false);
 }, 30_000);
+
+test("(h) a record name too long for its reason name is published under a fresh name", async () => {
+  const box = getInbox(TO);
+  const file = `${"m".repeat(245)}.json`;
+  const bytes = plantUnknown(file, "long-name-h");
+  await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+
+  expect(existsSync(join(box.fresh, file))).toBe(false);
+  const names = dlqJson(box.dlq);
+  expect(names).toHaveLength(1);
+  expect(names[0].startsWith("new-")).toBe(true);
+  expect(readFileSync(join(box.dlq, names[0]), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${names[0]}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);
+
+test("(i) a 210-byte record name is kept", async () => {
+  const box = getInbox(TO);
+  const file = `${"k".repeat(205)}.json`;
+  const bytes = plantUnknown(file, "kept-name-i");
+  await new MailClient(mailDir, undefined, TO, verifier()).deliverNext();
+
+  expect(existsSync(join(box.fresh, file))).toBe(false);
+  expect(dlqJson(box.dlq)).toEqual([file]);
+  expect(readFileSync(join(box.dlq, file), "utf-8")).toBe(bytes);
+  expect(readFileSync(join(box.dlq, `${file}.reason`), "utf-8")).toContain("class: unresolvable-principal");
+}, 30_000);

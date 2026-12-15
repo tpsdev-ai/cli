@@ -207,6 +207,12 @@ function rejectSidecarText(cls: MailboxRejectClass, reason: string): string {
 }
 
 const DLQ_NAME_ATTEMPTS = 8;
+/**
+ * The longest record name `publishToDlq` keeps, in bytes. It leaves room for
+ * `.reason` and the 45-byte promotion scratch suffix of the CLI's dlq re-drive,
+ * the same bound as `collisionFreeDlqName` in packages/cli/src/utils/mail.ts.
+ */
+const DLQ_KEPT_NAME_MAX_BYTES = 210;
 
 /** Whether two directory paths name one directory. */
 function sameDirectory(a: string, b: string): boolean {
@@ -219,8 +225,9 @@ function sameDirectory(a: string, b: string): boolean {
  * Publish a record into `dlqDir`. When the source directory and `dlqDir` are
  * different directories, the reason file is created with an exclusive open and
  * the record is hard-linked in, so neither replaces an existing file. The
- * record's own name is tried first, and a fresh name when that name or its
- * reason name is taken; a collision at the link step throws. When the link or the
+ * record's own name is tried first when it is at most DLQ_KEPT_NAME_MAX_BYTES
+ * bytes, and a fresh name when it is longer or when that name or its reason
+ * name is taken; a collision at the link step throws. When the link or the
  * source unlink fails, removal of what this call created is attempted; cleanup
  * is best effort and may leave an entry behind. When the source directory and
  * `dlqDir` are one directory, the record stays in place.
@@ -246,7 +253,8 @@ function publishToDlq(
   }
   const sourceDir = basename(dirname(sourcePath));
   for (let attempt = 0; attempt < DLQ_NAME_ATTEMPTS; attempt++) {
-    const name = attempt === 0 ? filename : `${sourceDir}-${randomUUID()}.json`;
+    const keep = attempt === 0 && Buffer.byteLength(filename) <= DLQ_KEPT_NAME_MAX_BYTES;
+    const name = keep ? filename : `${sourceDir}-${randomUUID()}.json`;
     const recordPath = join(dlqDir, name);
     const reasonPath = join(dlqDir, `${name}.reason`);
     if (lstatOrAbsent(recordPath) !== null || lstatOrAbsent(reasonPath) !== null) continue;
