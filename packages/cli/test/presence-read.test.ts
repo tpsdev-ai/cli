@@ -77,14 +77,14 @@ describe("cli#622 — readPresence", () => {
 
   test("a roster with an unknown activity value and an unknown last activity keeps every record and serves the values unchanged", async () => {
     const rows = [
-      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-a", 0.5, { activity: "juggling" }),
       beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
     ];
     const { url } = serve(presenceRoute(rows));
     const read = await readPresence({ flairUrl: url, sign: requestSigner(VIEWER, SEED) });
     if (read.status !== "ok") throw new Error(`expected ok, got ${read.reason}`);
     expect(read.agents.map((a) => [a.id, a.activity, a.lastActivity])).toEqual([
-      ["agent-a", "waiting", "waiting"],
+      ["agent-a", "juggling", "juggling"],
       ["agent-b", "idle", "standup"],
     ]);
   });

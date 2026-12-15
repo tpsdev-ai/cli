@@ -113,10 +113,16 @@ test.skipIf(process.env.TPS_TEST_REAL_FLAIR !== "1")("real Flair serves an offic
     await runOfficeStatus({ flairUrl, agentId: id, keyPath, noColor: true });
     const board = lines.join("\n");
     expect(board).toContain(id);
-    const rows = board.split("\n").filter((line) => /^(?:WAITING|[●◐○·?]) /.test(line));
-    expect(rows[0]).toContain(freshId);
-    expect(rows[0]?.startsWith("WAITING ")).toBe(true);
-    expect(rows[0]).toContain(task);
+    const ids = [id, freshId, staleId];
+    const rows = board
+      .split("\n")
+      .filter((line) => /^(?:WAITING|[●◐○·?]) /.test(line))
+      .filter((line) => ids.some((agentId) => line.includes(agentId)));
+    expect(rows).toHaveLength(ids.length);
+    const freshRow = rows.find((line) => line.includes(freshId)) ?? "";
+    expect(rows[0]).toBe(freshRow);
+    expect(freshRow.startsWith("WAITING ")).toBe(true);
+    expect(freshRow).toContain(task);
     const staleRow = rows.find((line) => line.includes(staleId)) ?? "";
     expect(staleRow).toContain("was: waiting");
     expect(staleRow).not.toContain("WAITING");
@@ -125,9 +131,11 @@ test.skipIf(process.env.TPS_TEST_REAL_FLAIR !== "1")("real Flair serves an offic
     await runOfficeStatus({ flairUrl, agentId: id, keyPath, noColor: true, json: true });
     const json = JSON.parse(lines.join("\n"));
     expect(json.agents.map((agent: { id: string }) => agent.id)).toContain(id);
-    expect(json.agents[0]).toMatchObject({ id: freshId, waiting: true, doing: task });
-    expect(json.agents.find((agent: { id: string }) => agent.id === staleId)).toMatchObject({ waiting: false, doing: "was: waiting" });
-    expect(json.agents.find((agent: { id: string }) => agent.id === id)).toMatchObject({ waiting: false });
+    const jsonAgents = json.agents.filter((agent: { id: string }) => ids.includes(agent.id));
+    expect(jsonAgents).toHaveLength(ids.length);
+    expect(jsonAgents[0]).toMatchObject({ id: freshId, waiting: true, doing: task });
+    expect(jsonAgents.find((agent: { id: string }) => agent.id === staleId)).toMatchObject({ waiting: false, doing: "was: waiting" });
+    expect(jsonAgents.find((agent: { id: string }) => agent.id === id)).toMatchObject({ waiting: false });
   } finally {
     restoreLog();
     restoreExit();

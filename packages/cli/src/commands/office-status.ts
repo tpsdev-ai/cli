@@ -90,8 +90,8 @@ function waitingMark(nc: boolean): string {
 }
 
 /**
- * The mark column's width: the plain WAITING mark. Every row reserves it, so
- * the columns after it start at the same offset with and without a waiter.
+ * The mark and separator occupy eight visible characters in the header and
+ * each agent row. The remaining columns use minimum widths.
  */
 const MARK_WIDTH = "WAITING".length;
 

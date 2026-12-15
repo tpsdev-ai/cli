@@ -307,11 +307,11 @@ describe("cli#1153 — office board columns", () => {
 
   test("a roster with an unknown activity and an unknown last activity renders every row and serves both values", async () => {
     const out = await status(presenceRoute([
-      beat("agent-a", 0.5, { activity: "waiting" }),
+      beat("agent-a", 0.5, { activity: "juggling" }),
       beat("agent-b", 0.5, { activity: "standup", activityUpdatedAt: Date.now() - 20 * 60_000 }),
     ]));
     expect(out).not.toContain("Cannot read Presence");
-    expect(row(out, "Agent A")).toContain("waiting");
+    expect(row(out, "Agent A")).toContain("juggling");
     expect(row(out, "Agent B")).toContain("was: standup");
   });
 
@@ -685,29 +685,26 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
     { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
     { id: "agent-c", name: "Agent C", role: "engineer", status: "active" },
   ];
-  const NAMES = AGENTS.map((a) => a.name);
   /** A fresh `waiting` row, with a task when one is supplied. Built at test time. */
   const waiting = (id: string, task?: string): PresenceRow =>
     beat(id, 0.5, task === undefined ? { activity: "waiting" } : { activity: "waiting", currentTask: task });
-  /** Every row of `out` that carries one of `names`, in board order. */
-  const rowNames = (out: string, names: string[]): string[] =>
-    lines(out).flatMap((line) => {
-      const name = names.find((n) => line.includes(n));
-      return name === undefined ? [] : [name];
-    });
-  /** Every row of `out` that starts with the plain WAITING mark, by name, in board order. */
-  const markedNames = (out: string, names: string[]): string[] =>
-    lines(out)
-      .filter((line) => line.startsWith("WAITING "))
-      .flatMap((line) => {
-        const name = names.find((n) => line.includes(n));
-        return name === undefined ? [] : [name];
-      });
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: deliberate — strip SGR styling to read the leading mark
+  const unstyled = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+  /** Every data row of `out`, styling stripped, in board order. */
+  const dataRows = (out: string): string[] =>
+    lines(out).map(unstyled).filter((line) => /^(?:WAITING |[●◐○·?◆])/.test(line));
+  /** The name on a data row: the 12-character column after the 8-character mark cell. */
+  const nameOf = (line: string): string => line.slice(8, 20).trim();
+  /** The name on every data row of `out`, in board order. */
+  const rowNames = (out: string): string[] => dataRows(out).map(nameOf);
+  /** The name on every data row of `out` that carries a waiting mark, in board order. */
+  const markedNames = (out: string): string[] =>
+    dataRows(out).filter((line) => line.startsWith("WAITING ") || line.startsWith("◆")).map(nameOf);
 
   test("a fresh waiting row leads active and idle rows, with its task and its marker without colour", async () => {
     const out = await status(presenceRoute([beat("agent-a", 0.5), waiting("agent-b", "needs approval"), beat("agent-c", 5)]), { agents: AGENTS });
-    expect(rowNames(out, NAMES)).toEqual(["Agent B", "Agent A", "Agent C"]);
-    expect(markedNames(out, NAMES)).toEqual(["Agent B"]);
+    expect(rowNames(out)).toEqual(["Agent B", "Agent A", "Agent C"]);
+    expect(markedNames(out)).toEqual(["Agent B"]);
     const line = lineOf(out, "Agent B");
     expect(line.startsWith("WAITING ")).toBe(true);
     expect(line).toContain("needs approval");
@@ -715,7 +712,7 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
 
   test("a fresh waiting row carries the magenta mark and task with colour", async () => {
     const out = await status(presenceRoute([beat("agent-a", 0.5), waiting("agent-b", "needs approval"), beat("agent-c", 5)]), { agents: AGENTS, noColor: false });
-    expect(rowNames(out, NAMES)).toEqual(["Agent B", "Agent A", "Agent C"]);
+    expect(rowNames(out)).toEqual(["Agent B", "Agent A", "Agent C"]);
     const line = lineOf(out, "Agent B");
     expect(line).toContain("\x1b[35m◆\x1b[0m");
     expect(line).toContain("\x1b[35mneeds approval\x1b[0m");
@@ -726,16 +723,22 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
       { id: "agent-a", name: "Agent A", role: "engineer", status: "active" },
       { id: "agent-b", name: "Agent B", role: "engineer", status: "active" },
     ];
-    const out = await status(presenceRoute([
+    const answer = () => presenceRoute([
       beat("agent-a", 0.5, { runtime: "runtime-a" }),
       beat("agent-b", 0.5, { activity: "waiting", currentTask: "needs approval", runtime: "runtime-b" }),
-    ]), { agents });
-    const ordinary = lineOf(out, "Agent A");
-    const waiter = lineOf(out, "Agent B");
-    expect(ordinary.indexOf("runtime-a")).toBe(waiter.indexOf("runtime-b"));
-    // The mark column is the plain WAITING mark plus its separator, then name
-    // (12), a space, and role (26).
-    expect(ordinary.indexOf("runtime-a")).toBe(48);
+    ]);
+    for (const noColor of [true, false]) {
+      const plain = lines(await status(answer(), { agents, noColor })).map(unstyled);
+      const header = plain.find((line) => line.includes("RUNTIME")) ?? "";
+      const ordinary = plain.find((line) => line.includes("Agent A")) ?? "";
+      const waiter = plain.find((line) => line.includes("Agent B")) ?? "";
+      // The mark column is the plain WAITING mark plus its separator, then name
+      // (12), a space, and role (26).
+      const offset = header.indexOf("RUNTIME");
+      expect(offset).toBe(48);
+      expect(ordinary.indexOf("runtime-a")).toBe(offset);
+      expect(waiter.indexOf("runtime-b")).toBe(offset);
+    }
   });
 
   test("a stale waiting row renders as was: waiting and keeps its order among the ordinary rows", async () => {
@@ -752,13 +755,12 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
 
   test("fresh waiting rows lead in Agent list order and a stale waiter keeps its place among the ordinary rows", async () => {
     const agents = [
-      { id: "ordinary-a", name: "Agent A", role: "engineer", status: "active" },
-      { id: "stale-waiter-b", name: "Agent B", role: "engineer", status: "active" },
       { id: "ordinary-c", name: "Agent C", role: "engineer", status: "active" },
+      { id: "stale-waiter-b", name: "Agent B", role: "engineer", status: "active" },
+      { id: "ordinary-a", name: "Agent A", role: "engineer", status: "active" },
       { id: "fresh-waiter-d", name: "Agent D", role: "engineer", status: "active" },
       { id: "fresh-waiter-e", name: "Agent E", role: "engineer", status: "active" },
     ];
-    const names = agents.map((a) => a.name);
     // The Presence roster arrives in a different order from the Agent list.
     const answer = () => presenceRoute([
       beat("ordinary-c", 0.5),
@@ -767,23 +769,23 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
       beat("stale-waiter-b", 0.5, { activity: "waiting", activityUpdatedAt: Date.now() - 20 * 60_000 }),
       waiting("fresh-waiter-d", "task d"),
     ]);
-    const expected = ["Agent D", "Agent E", "Agent A", "Agent B", "Agent C"];
+    const expected = ["Agent D", "Agent E", "Agent C", "Agent B", "Agent A"];
 
     const plain = await status(answer(), { agents });
-    expect(rowNames(plain, names)).toEqual(expected);
-    expect(markedNames(plain, names)).toEqual(["Agent D", "Agent E"]);
+    expect(rowNames(plain)).toEqual(expected);
+    expect(markedNames(plain)).toEqual(["Agent D", "Agent E"]);
     expect(lineOf(plain, "Agent B")).toContain("was: waiting");
     expect(lineOf(plain, "Agent B")).not.toContain("WAITING");
 
     const coloured = await status(answer(), { agents, noColor: false });
-    expect(rowNames(coloured, names)).toEqual(expected);
+    expect(rowNames(coloured)).toEqual(expected);
     expect(lineOf(coloured, "Agent D")).toContain("\x1b[35m◆\x1b[0m");
     expect(lineOf(coloured, "Agent E")).toContain("\x1b[35m◆\x1b[0m");
     expect(lineOf(coloured, "Agent B")).not.toContain("\x1b[35m◆");
 
     const parsed = jsonOut(await status(answer(), { agents, json: true })) as { agents: Array<{ id: string; waiting: boolean }> };
     expect(parsed.agents.map((a) => a.id)).toEqual([
-      "fresh-waiter-d", "fresh-waiter-e", "ordinary-a", "stale-waiter-b", "ordinary-c",
+      "fresh-waiter-d", "fresh-waiter-e", "ordinary-c", "stale-waiter-b", "ordinary-a",
     ]);
     expect(parsed.agents.map((a) => a.waiting)).toEqual([true, true, false, false, false]);
   });
@@ -899,9 +901,10 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
     label: string;
     agents: Array<Record<string, unknown> & { id: string; name: string }>;
     rows: () => PresenceRow[];
-    withoutAll: { rows: string[]; marked: string[] };
-    withAll: { rows: string[]; marked: string[] };
+    withoutAll: { rows: string[]; marked: string[]; ids: string[]; waiting: boolean[] };
+    withAll: { rows: string[]; marked: string[]; ids: string[]; waiting: boolean[] };
     shows?: { name: string; text: string };
+    absent?: string[];
   }
 
   const cases: WaitingCase[] = [
@@ -909,67 +912,89 @@ describe("flair#3390 — office status shows agents waiting on a person", () => 
       label: "a fresh waiter with no task is marked, leads and shows waiting",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), beat("agent-b", 0.5, { activity: "waiting" })],
-      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
-      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
+      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
+      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
       shows: { name: "Agent B", text: "waiting" },
     },
     {
       label: "a fresh waiter whose heartbeat is idle is marked and leads",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), beat("agent-b", 5, { activity: "waiting" })],
-      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
-      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
+      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
+      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
     },
     {
       label: "a fresh waiter whose heartbeat is old but inside the offline threshold is marked and leads",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), beat("agent-b", 9, { activity: "waiting", activityUpdatedAt: Date.now() })],
-      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
-      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"] },
+      withoutAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
+      withAll: { rows: ["Agent B", "Agent A"], marked: ["Agent B"], ids: ["agent-b", "agent-a"], waiting: [true, false] },
+    },
+    {
+      label: "a stale waiting activity with a current heartbeat is not marked and reads was: waiting",
+      agents: baseAgents,
+      rows: () => [beat("agent-a", 0.5), beat("agent-b", 0.5, { activity: "waiting", activityUpdatedAt: Date.now() - 20 * 60_000 })],
+      withoutAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      withAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      shows: { name: "Agent B", text: "was: waiting" },
     },
     {
       label: "an agent with a different fresh activity whose task text is waiting is not marked and is not promoted",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), beat("agent-b", 0.5, { activity: "coding", currentTask: "waiting" })],
-      withoutAll: { rows: ["Agent A", "Agent B"], marked: [] },
-      withAll: { rows: ["Agent A", "Agent B"], marked: [] },
+      withoutAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      withAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
     },
     {
       label: "a fresh activity that only begins with waiting is not marked",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), beat("agent-b", 0.5, { activity: "waiting-review" })],
-      withoutAll: { rows: ["Agent A", "Agent B"], marked: [] },
-      withAll: { rows: ["Agent A", "Agent B"], marked: [] },
+      withoutAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      withAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
     },
     {
       label: "a Presence record for an id absent from the Agent list adds no row",
       agents: baseAgents,
       rows: () => [beat("agent-a", 0.5), waiting("agent-x", "task x")],
-      withoutAll: { rows: ["Agent A", "Agent B"], marked: [] },
-      withAll: { rows: ["Agent A", "Agent B"], marked: [] },
+      withoutAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      withAll: { rows: ["Agent A", "Agent B"], marked: [], ids: ["agent-a", "agent-b"], waiting: [false, false] },
+      absent: ["agent-x", "task x"],
     },
     {
       label: "a human and a deactivated waiter are absent without --all and present and marked with it",
       agents: [agent("agent-a", "Agent A"), agent("agent-h", "Agent H", { kind: "human" }), agent("agent-d", "Agent D", { status: "deactivated" })],
       rows: () => [waiting("agent-h", "human task"), waiting("agent-d", "inactive task")],
-      withoutAll: { rows: ["Agent A"], marked: [] },
-      withAll: { rows: ["Agent H", "Agent D", "Agent A"], marked: ["Agent H", "Agent D"] },
+      withoutAll: { rows: ["Agent A"], marked: [], ids: ["agent-a"], waiting: [false] },
+      withAll: { rows: ["Agent H", "Agent D", "Agent A"], marked: ["Agent H", "Agent D"], ids: ["agent-h", "agent-d", "agent-a"], waiting: [true, true, false] },
     },
   ];
 
   test.each(cases.map((c) => [c.label, c] as const))("the waiting predicate: %s", async (_label, c) => {
-    const names = c.agents.map((a) => a.name);
-    const plain = await status(presenceRoute(c.rows()), { agents: c.agents });
-    expect(markedNames(plain, names)).toEqual(c.withoutAll.marked);
-    expect(rowNames(plain, names)).toEqual(c.withoutAll.rows);
-    if (c.shows) expect(lineOf(plain, c.shows.name)).toContain(c.shows.text);
+    for (const showAll of [false, true]) {
+      const expected = showAll ? c.withAll : c.withoutAll;
+      const opts = showAll ? { agents: c.agents, all: true } : { agents: c.agents };
 
-    const coloured = await status(presenceRoute(c.rows()), { agents: c.agents, noColor: false });
-    expect(rowNames(coloured, names)).toEqual(c.withoutAll.rows);
-    for (const name of c.withoutAll.marked) expect(lineOf(coloured, name)).toContain("\x1b[35m◆\x1b[0m");
+      const plain = await status(presenceRoute(c.rows()), opts);
+      expect(markedNames(plain)).toEqual(expected.marked);
+      expect(rowNames(plain)).toEqual(expected.rows);
+      if (c.shows) expect(lineOf(plain, c.shows.name)).toContain(c.shows.text);
 
-    const every = await status(presenceRoute(c.rows()), { agents: c.agents, all: true });
-    expect(markedNames(every, names)).toEqual(c.withAll.marked);
-    expect(rowNames(every, names)).toEqual(c.withAll.rows);
+      const coloured = await status(presenceRoute(c.rows()), { ...opts, noColor: false });
+      expect(markedNames(coloured)).toEqual(expected.marked);
+      expect(rowNames(coloured)).toEqual(expected.rows);
+      if (c.shows) expect(lineOf(coloured, c.shows.name)).toContain(c.shows.text);
+
+      const rawJson = await status(presenceRoute(c.rows()), { ...opts, json: true });
+      const parsed = jsonOut(rawJson) as { agents: Array<{ id: string; name: string; waiting: boolean; doing: string | null }> };
+      expect(parsed.agents.map((a) => a.id)).toEqual(expected.ids);
+      expect(parsed.agents.map((a) => a.waiting)).toEqual(expected.waiting);
+      if (c.shows) expect(parsed.agents.find((a) => a.name === c.shows!.name)?.doing).toBe(c.shows.text);
+
+      for (const word of c.absent ?? []) {
+        expect(plain).not.toContain(word);
+        expect(coloured).not.toContain(word);
+        expect(rawJson).not.toContain(word);
+      }
+    }
   });
 });
