@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { isDeepStrictEqual } from "node:util";
 import { MailDeliverBodySchema } from "./wire-mail.js";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, type BigIntStats, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import {
@@ -237,13 +237,17 @@ function readMessagesFromDir(dir: string, read: boolean, location: "new" | "cur"
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
 }
 
-function listMessageFiles(dir: string, fresh = false): string[] {
-  if (!existsSync(dir)) return [];
-  // Files only — a directory named `*.json` (e.g. a fault injection or a
-  // stray artifact) must never be handed to a reader and throw EISDIR.
-  return readdirSync(dir, { withFileTypes: true })
+// Files only — a directory named `*.json` (e.g. a fault injection or a
+// stray artifact) must never be handed to a reader and throw EISDIR.
+function messageFilesFrom(entries: Dirent[], fresh = false): string[] {
+  return entries
     .filter((e) => e.isFile() && (fresh ? isMailboxMessageFile(e.name) : e.name.endsWith(".json")))
     .map((e) => e.name);
+}
+
+function listMessageFiles(dir: string, fresh = false): string[] {
+  if (!existsSync(dir)) return [];
+  return messageFilesFrom(readdirSync(dir, { withFileTypes: true }), fresh);
 }
 
 function isConfirmedAbsent(path: string): boolean {
@@ -2005,17 +2009,35 @@ function escapeDiagnosticLine(text: string): string {
  * Re-drive dlq/ entries whose sidecar class is RETRYABLE through promote().
  * Returns every successful promote() result from the pass, including successes
  * before and after a throwing entry. Throws from individual promotions are logged.
- * When any re-drive entry throws in a check, that check runs no automatic GC.
+ * When any re-drive entry throws or the re-drive listing of dlq/ fails in a
+ * check, that check runs no automatic GC.
  */
 export async function redriveRetryable(agent: string, dlqDir: string, verify: MailVerifyConfig = {}): Promise<PromoteOk[]> {
   return (await redriveRetryableImpl(agent, dlqDir, verify)).promoted;
 }
 
-async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig): Promise<{ promoted: PromoteOk[]; threw: boolean }> {
+async function redriveRetryableImpl(
+  agent: string,
+  dlqDir: string,
+  verify: MailVerifyConfig,
+  options: { tolerateListFailure?: boolean } = {},
+): Promise<{ promoted: PromoteOk[]; threw: boolean }> {
   assertValidAgentId(agent);
   const promoted: PromoteOk[] = [];
   let threw = false;
-  for (const f of listMessageFiles(dlqDir)) {
+  let entries: Dirent[] = [];
+  if (existsSync(dlqDir)) {
+    // Only the directory read is covered: filtering and mapping run outside.
+    try {
+      entries = readdirSync(dlqDir, { withFileTypes: true });
+    } catch (err) {
+      if (!options.tolerateListFailure) throw err;
+      console.error(escapeDiagnosticLine(`[mail] could not list dlq/ for re-drive: ${err instanceof Error ? err.message : String(err)}`));
+      return { promoted, threw: true };
+    }
+  }
+  const files = messageFilesFrom(entries);
+  for (const f of files) {
     const side = readReasonSidecar(dlqDir, f);
     if (!side || !RETRYABLE_REJECT_CLASSES.has(side.cls)) continue;
     let result: PromoteResult;
@@ -2304,7 +2326,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
 
   // 2. Self-heal: re-drive dlq/ entries whose readable sidecar names a class in
   //    RETRYABLE_REJECT_CLASSES. This pass skips every other class.
-  const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify);
+  const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify, { tolerateListFailure: true });
   for (const result of redrive.promoted) messages.push(result.message);
 
   try {
@@ -2373,8 +2395,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // When any promotion or re-drive entry throws in a check, that check runs no
-  // automatic GC, matching GC deferral on a propagated throw.
+  // When any promotion or re-drive entry throws, or the re-drive listing of
+  // dlq/ fails, in a check, that check runs no automatic GC, matching GC
+  // deferral on a propagated throw.
   if (!redrive.threw && !freshThrew) {
     try { gcMessages(agent); } catch { /* never block delivery */ }
   }
