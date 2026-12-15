@@ -94,4 +94,27 @@ for (const [label, script] of SCRIPTS) {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  test(`deploy-bot ${label} rejects an invalid identity-file id when imported`, () => {
+    const home = mkdtempSync(join(tmpdir(), "deploy-bot-id-"));
+    try {
+      const identityFile = join(home, ".tps", "identity", "agent.json");
+      mkdirSync(join(home, ".tps", "identity"), { recursive: true });
+      writeFileSync(identityFile, JSON.stringify({ id: "a--b" }));
+      const env = { ...process.env, HOME: home, DEPLOY_BOT_HOST_AGENT: "host-a" };
+      delete env.DEPLOY_BOT_AGENT;
+      // Importing runs the id check, so an invalid id stops the import before the marker prints.
+      const result = spawnSync(
+        process.execPath,
+        ["-e", `await import(${JSON.stringify(script)}); console.log("deploy-bot-imported");`],
+        { env, encoding: "utf8", timeout: 20000 },
+      );
+      expect(result.status).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toBe(`Invalid agent id from ${identityFile}: a--b\n`);
+      expect(existsSync(join(home, ".tps", "mail"))).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
 }
