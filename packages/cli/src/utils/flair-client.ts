@@ -142,7 +142,7 @@ export interface SkillScanResult {
 }
 
 /** The activity vocabulary Flair's Presence contract accepts. */
-export type PresenceActivity = "coding" | "reviewing" | "planning" | "debugging" | "idle";
+export type PresenceActivity = "coding" | "reviewing" | "planning" | "debugging" | "idle" | "waiting";
 
 export class FlairRequestError extends Error {
   constructor(message: string, public readonly status: number) {
