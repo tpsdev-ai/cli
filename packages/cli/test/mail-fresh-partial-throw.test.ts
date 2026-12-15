@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FlairClient } from "../src/utils/flair-client.js";
-import { checkMessages, getInbox, promote, sendMessage } from "../src/utils/mail.js";
+import { checkMessages, getInbox, promote, sendMessage, type PromoteRejectClass } from "../src/utils/mail.js";
 import { buildSignedEnvelope, pubkeyFromSeed } from "./helpers/stub-flair.js";
 
 const seed = Buffer.alloc(32, 3);
@@ -242,3 +242,39 @@ test("a check that returns nothing with only throwing sources runs no automatic 
   expect(fs.existsSync(dlqPath)).toBe(false);
   expect(fs.existsSync(`${dlqPath}.reason`)).toBe(false);
 });
+
+// Whether the dlq/ re-drive pass retries a record whose sidecar names each
+// class, written out per class rather than derived from RETRYABLE_REJECT_CLASSES.
+const retriedByRedrive: Record<PromoteRejectClass, boolean> = {
+  "verify-unavailable": true,
+  "storage-unavailable": true,
+  busy: true,
+  "inbox-full": true,
+  invalid: false,
+  "unresolvable-principal": false,
+  "wrong-recipient": false,
+  replay: false,
+  unverified: false,
+};
+for (const [cls, retried] of Object.entries(retriedByRedrive) as [PromoteRejectClass, boolean][]) {
+  test(`mail check re-drives a dlq/ record whose sidecar class is ${cls}: ${retried}`, async () => {
+    const { dlq, cur } = getInbox("agent-a");
+    fs.mkdirSync(dlq, { recursive: true });
+    const path = join(dlq, "probe.json");
+    const env = buildSignedEnvelope("agent-b", "agent-a", "ok", { "agent-b": seed });
+    const raw = JSON.stringify({ id: env.messageId, from: env.from, to: env.to, body: JSON.stringify(env), timestamp: env.timestamp, read: false });
+    const side = `class: ${cls}\nReason: fixture\n`;
+    fs.writeFileSync(path, raw);
+    fs.writeFileSync(`${path}.reason`, side);
+    expect((await checkMessages("agent-a")).map((m) => m.body)).toEqual(retried ? ["ok"] : []);
+    expect(verifierState.value.mock.calls).toHaveLength(retried ? 1 : 0);
+    expect(fs.existsSync(join(cur, "probe.json"))).toBe(retried);
+    if (retried) {
+      expect(fs.existsSync(path)).toBe(false);
+      expect(fs.existsSync(`${path}.reason`)).toBe(false);
+    } else {
+      expect(fs.readFileSync(path, "utf8")).toBe(raw);
+      expect(fs.readFileSync(`${path}.reason`, "utf8")).toBe(side);
+    }
+  });
+}
