@@ -12,8 +12,8 @@ import {
   parseSignedEnvelope, isMailboxMessageFile,
   peekConsumedForMailboxRoot,
   placeCurRecord, fileIdentity, matchesFileIdentity, pendingPlacementEntries, relayAcceptanceLockRoot, tryAcquireRelayMoveLock, mailboxLockRoot,
+  isValidAgentId,
 } from "@tpsdev-ai/agent";
-import { sanitizeIdentifier } from "../schema/sanitizer.js";
 import { logEvent } from "./archive.js";
 import { acquireMailLock, acquireMailLockSync, mailLockPath, type MailLock } from "./mail-lock.js";
 import { createMailVerifyClient, type MailVerifyConfig } from "./mail-verify.js";
@@ -118,8 +118,7 @@ export class RelayedRecordInvalidError extends Error {
 }
 
 export function assertValidAgentId(agent: string): void {
-  const safe = sanitizeIdentifier(agent);
-  if (!agent || safe !== agent) {
+  if (!isValidAgentId(agent)) {
     throw new Error(`Invalid agent id: ${agent}`);
   }
 }

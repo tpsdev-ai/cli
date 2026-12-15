@@ -1,0 +1,1 @@
+- **One agent id rule across mail, bridge principals and deploy-bot.** An id must be 1-64 letters, digits, `_` or `-`, with no leading or trailing `-` and no `--`; deploy-bot reports where an invalid id came from and exits.

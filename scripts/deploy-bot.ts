@@ -3,24 +3,28 @@ import { execSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isMailboxMessageFile } from "@tpsdev-ai/agent";
+import { isMailboxMessageFile, isValidAgentId } from "@tpsdev-ai/agent";
 import { promote, redriveRetryable } from "../packages/cli/src/utils/mail.js";
 
 const HOME = homedir();
 
-function resolveAgentId(): string {
-  if (process.env.DEPLOY_BOT_AGENT) return process.env.DEPLOY_BOT_AGENT;
+function resolveAgentId(): { id: string; source: string } {
+  if (process.env.DEPLOY_BOT_AGENT) return { id: process.env.DEPLOY_BOT_AGENT, source: "DEPLOY_BOT_AGENT" };
   const agentFile = join(HOME, ".tps", "identity", "agent.json");
   if (existsSync(agentFile)) {
     try {
       const parsed = JSON.parse(readFileSync(agentFile, "utf-8"));
-      if (parsed?.id) return String(parsed.id);
+      if (parsed?.id) return { id: String(parsed.id), source: agentFile };
     } catch {}
   }
   throw new Error("Could not determine agent ID. Set DEPLOY_BOT_AGENT env var.");
 }
 
-const AGENT_ID = resolveAgentId();
+const { id: AGENT_ID, source: AGENT_ID_SOURCE } = resolveAgentId();
+if (!isValidAgentId(AGENT_ID)) {
+  console.error(`Invalid agent id from ${AGENT_ID_SOURCE}: ${AGENT_ID}`);
+  process.exit(1);
+}
 const TPS_DIR = process.env.DEPLOY_BOT_TPS_DIR ?? join(HOME, "tps");
 const HOST_AGENT = process.env.DEPLOY_BOT_HOST_AGENT ?? "rockit";
 const RUN_ALLOWLIST = (process.env.DEPLOY_BOT_RUN_CMDS ?? "df -h,uptime,bun --version,git log --oneline -5")
