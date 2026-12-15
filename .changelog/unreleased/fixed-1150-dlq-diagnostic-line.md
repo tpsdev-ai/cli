@@ -1,0 +1,1 @@
+- **The CLI's `[mail] failed to dead-letter` diagnostic now prints on one line.** It escapes CR and LF in the file name and the error text.
