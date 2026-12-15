@@ -542,13 +542,18 @@ describe("reporting failures", () => {
   test("a throwing error log preserves a rejection whose DLQ move failed", async () => {
     const c = new MailClient(mailDir, failingEvents(), AGENT, verifier());
     writeFileSync(fresh("m1.json"), "{}");
-    mkdirSync(join(root, "dlq", "m1.json"));
+    const realLink = fs.linkSync;
+    const dlqPrefix = join(realpathSync(root), "dlq") + "/";
+    const linkFault = spyOn(fs, "linkSync").mockImplementation((((from, to) => {
+      if (String(to).startsWith(dlqPrefix)) throw new Error("dlq link failed");
+      return realLink(from, to);
+    }) as typeof fs.linkSync));
     const error = spyOn(console, "error").mockImplementation(() => { throw new Error("error log failed"); });
     try {
       expect(await c.deliverNext()).toEqual({ status: "idle" });
       expect(newFiles()).toEqual(["m1.json"]);
       expect(error).toHaveBeenCalled();
-    } finally { error.mockRestore(); }
+    } finally { error.mockRestore(); linkFault.mockRestore(); }
   });
 });
 

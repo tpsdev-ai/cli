@@ -1,6 +1,6 @@
-import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isMailboxMessageFile } from "../lib/mailbox-filename.js";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { EventLogger } from "../telemetry/events.js";
 import { sanitizeError } from "../telemetry/events.js";
@@ -192,7 +192,7 @@ type VerifyOutcome =
   | { pass: false; class: MailboxRejectClass; reason: string; from?: string };
 
 /**
- * Write the dlq sidecar for a TERMINAL rejection.
+ * The dlq sidecar text for a TERMINAL rejection.
  *
  * It mirrors the shared mail convention's FORMAT — file name `<record>.reason`
  * and a first line `class: <class>`, the shape the shared re-drive's
@@ -200,15 +200,100 @@ type VerifyOutcome =
  * reproduce the shared reject boundary: only the terminal classes above are
  * emitted, and a retryable outcome (Flair unreachable) writes NO sidecar at all
  * (the record is left in `new/`). So it is "format + the terminal class names
- * this path emits", not the full boundary. (This path previously wrote
- * `${file}.reject` with a bare reason, which no shared reader scans.)
+ * this path emits", not the full boundary.
  */
-function writeRejectSidecar(dlqDir: string, filename: string, cls: MailboxRejectClass, reason: string): void {
-  writeFileSync(
-    join(dlqDir, `${filename}.reason`),
-    `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`,
-    "utf-8",
-  );
+function rejectSidecarText(cls: MailboxRejectClass, reason: string): string {
+  return `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`;
+}
+
+const DLQ_NAME_ATTEMPTS = 8;
+/**
+ * The longest record name `publishToDlq` keeps, in bytes. It leaves room for
+ * `.reason` and the 45-byte promotion scratch suffix of the CLI's dlq re-drive,
+ * the same bound as `collisionFreeDlqName` in packages/cli/src/utils/mail.ts.
+ * It applies only when the source and `dlq/` are different directories.
+ */
+const DLQ_KEPT_NAME_MAX_BYTES = 210;
+
+/** Whether two directory paths name one directory. */
+function sameDirectory(a: string, b: string): boolean {
+  const left = statSync(a, { bigint: true });
+  const right = statSync(b, { bigint: true });
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+/**
+ * Publish a record into `dlqDir`. When the source directory and `dlqDir` are
+ * different directories, the reason file is created with an exclusive open and
+ * the record is hard-linked in, so neither replaces an existing file. The
+ * record's own name is tried first when it is at most DLQ_KEPT_NAME_MAX_BYTES
+ * bytes, and a fresh name when it is longer or when that name or its reason
+ * name is taken; this name selection applies only when the source and `dlq/`
+ * are different directories. A collision at the link step throws. When the link or the
+ * source unlink fails, removal of what this call created is attempted; cleanup
+ * is best effort and may leave an entry behind. When the source directory and
+ * `dlqDir` are one directory, the record stays in place.
+ */
+function publishToDlq(
+  sourcePath: string,
+  dlqDir: string,
+  filename: string,
+  cls: MailboxRejectClass,
+  reason: string,
+): string {
+  mkdirSync(dlqDir, { recursive: true });
+  if (sameDirectory(dirname(sourcePath), dlqDir)) {
+    const reasonPath = join(dlqDir, `${filename}.reason`);
+    if (lstatOrAbsent(reasonPath) === null) {
+      try {
+        writeFileSync(reasonPath, rejectSidecarText(cls, reason), { encoding: "utf-8", flag: "wx" });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      }
+    }
+    return filename;
+  }
+  const sourceDir = basename(dirname(sourcePath));
+  for (let attempt = 0; attempt < DLQ_NAME_ATTEMPTS; attempt++) {
+    const keep = attempt === 0 && Buffer.byteLength(filename) <= DLQ_KEPT_NAME_MAX_BYTES;
+    const name = keep ? filename : `${sourceDir}-${randomUUID()}.json`;
+    const recordPath = join(dlqDir, name);
+    const reasonPath = join(dlqDir, `${name}.reason`);
+    if (lstatOrAbsent(recordPath) !== null || lstatOrAbsent(reasonPath) !== null) continue;
+    let fd: number;
+    try {
+      fd = openSync(reasonPath, "wx");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw err;
+    }
+    try {
+      writeFileSync(fd, rejectSidecarText(cls, reason), "utf-8");
+      closeSync(fd);
+    } catch (err) {
+      try { closeSync(fd); } catch { /* already closed or unusable */ }
+      try { unlinkSync(reasonPath); } catch { /* best effort */ }
+      throw err;
+    }
+    try {
+      linkSync(sourcePath, recordPath);
+    } catch (err) {
+      try { unlinkSync(reasonPath); } catch { /* best effort */ }
+      throw err;
+    }
+    try {
+      unlinkSync(sourcePath);
+    } catch (err) {
+      // The link succeeded but the source could not be unlinked. Attempt to
+      // withdraw the published entry. Cleanup is best effort and may leave an
+      // entry behind.
+      try { unlinkSync(recordPath); } catch { /* best effort */ }
+      try { unlinkSync(reasonPath); } catch { /* best effort */ }
+      throw err;
+    }
+    return name;
+  }
+  throw new Error(`could not reserve a dlq name for ${filename}`);
 }
 
 function sameFileIdentity(a: string, b: string): boolean {
@@ -617,9 +702,9 @@ export class MailClient {
       if (!replay.ownsPendingPlacement(messageId, file) || !readFileSync(join(roots.mailbox, "cur", file)).equals(bytes)) {
         return deferred("record-changed", `cur/${file} identity absent or mismatched, or bytes changed; not quarantined`, file);
       }
-      mkdirSync(join(roots.mailbox, "dlq"), { recursive: true });
-      writeRejectSidecar(join(roots.mailbox, "dlq"), file, "invalid", reason);
-      renameSync(join(roots.mailbox, "cur", file), join(roots.mailbox, "dlq", file));
+      publishToDlq(
+        join(roots.mailbox, "cur", file), join(roots.mailbox, "dlq"), file, "invalid", reason,
+      );
       replay.finishPlacement(messageId, file);
       return deferred(reason, `cur/${file} quarantined: ${reason}; intent cleared`, file);
     } finally {
@@ -1043,18 +1128,21 @@ export class MailClient {
     roots: OperationRoots,
   ): void {
     const dlqDir = join(roots.mailbox, "dlq");
-    const dlqPath = join(dlqDir, file);
+    let mailboxLock: MailLock | null = null;
     let relayLock: MailLock | null = null;
     try {
+      mailboxLock = acquireMailLockSync(roots.mailbox, { timeoutMs: 0 });
+      if (!mailboxLock) return;
+      if (lstatOrAbsent(srcPath) === null) return;
       let record: unknown;
       try { record = JSON.parse(readFileSync(srcPath, "utf-8")); } catch {}
+      // The relay lock applies to identifiable relay records.
       relayLock = tryAcquireRelayMoveLock(record, roots.mailRoot);
       if (!relayLock) return;
-      if (srcPath !== dlqPath) renameSync(srcPath, dlqPath);
-      writeRejectSidecar(dlqDir, file, rejected.class, rejected.reason);
+      publishToDlq(srcPath, dlqDir, file, rejected.class, rejected.reason);
     } catch (err) {
       report(() => console.error(`[MailClient] failed to dead-letter ${file}: ${sanitizeError(err)}`));
-    } finally { relayLock?.release(); }
+    } finally { relayLock?.release(); mailboxLock?.release(); }
     report(() => this.events?.emit({
       type: "mail.receive",
       agent: this.agentId,
