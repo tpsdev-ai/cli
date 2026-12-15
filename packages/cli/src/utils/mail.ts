@@ -1989,6 +1989,14 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
 }
 
 /**
+ * Render a diagnostic for stderr as one physical line: CR and LF become their
+ * escape sequences.
+ */
+function escapeDiagnosticLine(text: string): string {
+  return text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+}
+
+/**
  * Re-drive dlq/ entries whose sidecar class is RETRYABLE through promote().
  * Returns every successful promote() result from the pass, including successes
  * before and after a throwing entry. Throws from individual promotions are logged.
@@ -2010,7 +2018,7 @@ async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailV
       result = await promote(agent, join(dlqDir, f), verify);
     } catch (err) {
       threw = true;
-      console.error(`[mail] re-drive of ${f} failed: ${err instanceof Error ? err.message : String(err)}`);
+      console.error(escapeDiagnosticLine(`[mail] re-drive of ${f} failed: ${err instanceof Error ? err.message : String(err)}`));
       continue;
     }
     if (result.ok) promoted.push(result);
@@ -2273,9 +2281,19 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   const nowIso = new Date().toISOString();
   const nowMs = Date.now();
 
-  // 1. Promote new/ → cur/ through the single enforcement point.
+  // 1. Promote new/ → cur/ through the single enforcement point. A promotion
+  //    that throws is reported by file and left for a later check; the records
+  //    promoted before and after it in this pass are still returned.
+  let freshThrew = false;
   for (const f of listMessageFiles(inbox.fresh, true)) {
-    const result = await promote(agent, join(inbox.fresh, f), verify);
+    let result: PromoteResult;
+    try {
+      result = await promote(agent, join(inbox.fresh, f), verify);
+    } catch (err) {
+      freshThrew = true;
+      console.error(escapeDiagnosticLine(`[mail] promotion of ${f} failed: ${err instanceof Error ? err.message : String(err)}`));
+      continue;
+    }
     if (result.ok) messages.push(result.message);
   }
 
@@ -2351,9 +2369,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     } catch { continue; }
   }
 
-  // When any re-drive entry throws in a check, that check runs no automatic GC,
-  // matching GC deferral on a propagated throw.
-  if (!redrive.threw) {
+  // When any promotion or re-drive entry throws in a check, that check runs no
+  // automatic GC, matching GC deferral on a propagated throw.
+  if (!redrive.threw && !freshThrew) {
     try { gcMessages(agent); } catch { /* never block delivery */ }
   }
 
