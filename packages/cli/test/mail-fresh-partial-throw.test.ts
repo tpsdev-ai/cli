@@ -5,7 +5,7 @@ import * as fs from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { FlairClient } from "../src/utils/flair-client.js";
-import { checkMessages, getInbox, sendMessage } from "../src/utils/mail.js";
+import { checkMessages, getInbox, promote, sendMessage } from "../src/utils/mail.js";
 import { buildSignedEnvelope, pubkeyFromSeed } from "./helpers/stub-flair.js";
 
 const seed = Buffer.alloc(32, 3);
@@ -128,6 +128,29 @@ test("a promotion failure escapes every CR and LF in the error detail", async ()
   expect(line.split("\\r").length - 1).toBe(4);
   expect(line.split("\\n").length - 1).toBe(4);
   expect(fs.existsSync(target)).toBe(true);
+});
+
+test("a dead-letter failure escapes every CR and LF in the file name and the error detail", async () => {
+  const detailRoot = join(root, "dead\r1\nx");
+  fs.mkdirSync(detailRoot);
+  process.env.TPS_MAIL_DIR = detailRoot;
+  const inbox = getInbox("agent-a");
+  const target = join(inbox.fresh, "plain\r1\nx\rd.json");
+  fs.writeFileSync(target, "not json");
+  // A file where dlq/ belongs makes the dead-letter move throw.
+  fs.rmdirSync(inbox.dlq);
+  fs.writeFileSync(inbox.dlq, "not a directory");
+  const stderr = spyOn(console, "error").mockImplementation(() => {});
+
+  expect(await promote("agent-a", target)).toEqual({ ok: false, class: "invalid", reason: expect.any(String) });
+  expect(stderr.mock.calls).toHaveLength(1);
+  expect(stderr.mock.calls[0]).toHaveLength(1);
+  expect(typeof stderr.mock.calls[0]![0]).toBe("string");
+  const line = String(stderr.mock.calls[0]![0]);
+  expect(line).toContain("[mail] failed to dead-letter plain\\r1\\nx\\rd.json:");
+  expect(line).toContain("dead\\r1\\nx");
+  expect(line.includes("\r")).toBe(false);
+  expect(line.includes("\n")).toBe(false);
 });
 
 test("one check reports each of two throwing fresh records and delivers both after recovery", async () => {

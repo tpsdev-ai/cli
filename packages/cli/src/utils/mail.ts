@@ -1221,9 +1221,9 @@ export function sendMessage(to: string, body: string, from?: string, relayDelive
 // verification is exactly how it rotted (the shipped verifier was dead because
 // the only live caller passed two arguments and the client was the third).
 //
-// Reject classes: `verify-unavailable` is RETRYABLE (a Flair outage quarantines
-// inbound until Flair returns, then self-heals on a later check); the rest are
-// terminal. All rejections dead-letter to dlq/ with a `<file>.reason` sidecar —
+// Reject classes: RETRYABLE_REJECT_CLASSES holds the ones a later check re-drives
+// (see its doc comment); every other class is terminal. All rejections
+// dead-letter to dlq/ with a `<file>.reason` sidecar —
 // ONE convention (the CLI used to write `.reject`, which the daily surfacing
 // never saw).
 //
@@ -1249,10 +1249,14 @@ export type PromoteRejectClass =
   | "inbox-full";
 
 /**
- * Reject classes a later check will re-drive. `verify-unavailable` (a Flair
- * outage) and `storage-unavailable` (a transient disk/write fault) are both
- * RETRYABLE: the inbound is quarantined rather than dropped, and the next
- * `mail check` re-drives it until the fault clears. Everything else is
+ * Reject classes a later check will re-drive:
+ * - `verify-unavailable`: a Flair outage stopped verification.
+ * - `storage-unavailable`: a transient disk/write fault during promotion.
+ * - `busy`: contention or a concurrent change kept delivery from completing
+ *   this time.
+ * - `inbox-full`: the recipient's inbox is at capacity.
+ * These are quarantined rather than dropped, and the next `mail check`
+ * re-drives them until the fault clears. Every class not in this set is
  * terminal and is never retried.
  */
 // Exported so the no-downgrade drill can assert membership DIRECTLY: the pin is
@@ -1282,7 +1286,7 @@ const REASON_CLASS_RE = /^class:\s*(\S+)/m;
 
 /**
  * Write the dlq sidecar. First line is `class: <class>` so a retry pass can
- * find retryable (`verify-unavailable`) entries without re-verifying.
+ * find entries whose class is in RETRYABLE_REJECT_CLASSES without re-verifying.
  */
 function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
   return `class: ${cls}\nPromote rejected at ${new Date().toISOString()}\nReason: ${reason}\n`;
@@ -1472,7 +1476,7 @@ function rejectToDlq(
       keepSourceOnCollision: RETRYABLE_REJECT_CLASSES.has(cls) && placementPending(dirs.root, filename),
     });
   } catch (err: any) {
-    console.error(`[mail] failed to dead-letter ${filename}: ${err?.message ?? err}`);
+    console.error(escapeDiagnosticLine(`[mail] failed to dead-letter ${filename}: ${err?.message ?? err}`));
   } finally { relayLock?.release(); mailboxLock?.release(); }
 }
 
@@ -2297,9 +2301,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     if (result.ok) messages.push(result.message);
   }
 
-  // 2. Self-heal: re-drive quarantined RETRYABLE entries (a Flair outage or a
-  //    transient storage fault). Terminal rejects (invalid/wrong-recipient/
-  //    replay) are NOT retried.
+  // 2. Self-heal: re-drive quarantined entries whose class is in
+  //    RETRYABLE_REJECT_CLASSES. Every other reject class is terminal and is
+  //    NOT retried.
   const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify);
   for (const result of redrive.promoted) messages.push(result.message);
 

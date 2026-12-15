@@ -1,0 +1,1 @@
+- **A failed dead-letter move now prints its diagnostic on one line.** CR and LF in the file name and the error text are escaped, as the re-drive and promotion diagnostics already are.
