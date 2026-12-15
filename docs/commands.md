@@ -87,7 +87,7 @@ For the remote-relay model — including provisioning a new branch office VM, tr
 tps office start <agent>            # Docker-sandbox model
 tps office stop <agent>
 tps office list
-tps office status [agent]
+tps office status [agent]           # No agent: Flair office board (--all, --no-color, --json)
 
 tps office join <name> <join-token> # Remote-relay model: pair a remote branch
   [--tunnel-via <ssh-host>] [--port <n>] [--force]
@@ -110,7 +110,8 @@ tps office revoke <name>            # Drop a paired branch from the registry
 
 **Common to both:**
 - `list`: List entries from `~/.tps/branch-office/` (one row per known branch alias, with sandbox-presence flag). Output is local registry state, not live connection health — use `status` for that.
-- `status [agent]`: Show live connection state (Docker container status for sandboxes, or relay heartbeat + reconnect-count + message counters from `~/.tps/connections/<agent>.json` for remote relays).
+- `status` (no agent): Show the Flair office board. The status dot and the RUNTIME column come from Presence, and the rows are the Flair Agent list. `--all` shows every Agent record that passes the board's validation, including deactivated and human records. `--no-color` turns off ANSI colour and `--json` prints the board as JSON.
+- `status <agent>`: In text output, show Docker container state, local relay PID state, outbox counts and available supervision information. With `--json`, report the container state when available, otherwise the relay-derived status.
 
 ### `tps branch` (branch side)
 
