@@ -2006,11 +2006,24 @@ export async function redriveRetryable(agent: string, dlqDir: string, verify: Ma
   return (await redriveRetryableImpl(agent, dlqDir, verify)).promoted;
 }
 
-async function redriveRetryableImpl(agent: string, dlqDir: string, verify: MailVerifyConfig): Promise<{ promoted: PromoteOk[]; threw: boolean }> {
+async function redriveRetryableImpl(
+  agent: string,
+  dlqDir: string,
+  verify: MailVerifyConfig,
+  options: { tolerateListFailure?: boolean } = {},
+): Promise<{ promoted: PromoteOk[]; threw: boolean }> {
   assertValidAgentId(agent);
   const promoted: PromoteOk[] = [];
   let threw = false;
-  for (const f of listMessageFiles(dlqDir)) {
+  let files: string[];
+  try {
+    files = listMessageFiles(dlqDir);
+  } catch (err) {
+    if (!options.tolerateListFailure) throw err;
+    console.error(escapeDiagnosticLine(`[mail] could not list dlq/ for re-drive: ${err instanceof Error ? err.message : String(err)}`));
+    return { promoted, threw: true };
+  }
+  for (const f of files) {
     const side = readReasonSidecar(dlqDir, f);
     if (!side || !RETRYABLE_REJECT_CLASSES.has(side.cls)) continue;
     let result: PromoteResult;
@@ -2300,7 +2313,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   // 2. Self-heal: re-drive quarantined RETRYABLE entries (a Flair outage or a
   //    transient storage fault). Terminal rejects (invalid/wrong-recipient/
   //    replay) are NOT retried.
-  const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify);
+  const redrive = await redriveRetryableImpl(agent, inbox.dlq, verify, { tolerateListFailure: true });
   for (const result of redrive.promoted) messages.push(result.message);
 
   try {
