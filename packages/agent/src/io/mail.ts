@@ -315,6 +315,9 @@ const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "c
  * copied unchanged. Write, fsync, rename over the source, fsync the directory.
  */
 function clearIncomingLocalState(srcPath: string, body: string): void {
+  try {
+    if (!lstatSync(srcPath).isFile()) return;
+  } catch { return; }
   let parsed: unknown;
   try { parsed = JSON.parse(body); } catch { return; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
@@ -324,8 +327,7 @@ function clearIncomingLocalState(srcPath: string, body: string): void {
     if (field in wrapper) { delete wrapper[field]; cleared = true; }
   }
   if (!cleared) return;
-  // Dot-prefixed and not `.json`: the agent scan skips dot-files and gc's
-  // cur/ listing matches `.json`.
+  // Dot-prefixed and not `.json`: the agent scan skips dot-files in new/.
   const dir = dirname(srcPath);
   const tmpPath = join(dir, `.${randomUUID()}.tmp`);
   const fd = openSync(tmpPath, "wx", 0o600);

@@ -5,7 +5,7 @@
  * MailClient APIs, standalone gcMessages.
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as ed from "@noble/ed25519";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -157,5 +157,44 @@ describe("agent promotion clears incoming local state (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(3);
     for (const path of [stampedPath, checkoutPath, ordinaryPath]) expect(existsSync(path)).toBe(false);
     expect(existsSync(controlPath)).toBe(true);
+  });
+
+  /** A symlink in new/ whose target is a valid wrapper carrying a local-state field. */
+  function plantSymlink(): { inbox: ReturnType<typeof getInbox>; link: string; target: string; wrapperText: string } {
+    const env = buildSignedEnvelope(SENDER, OWNER, "body of symlinked", { [SENDER]: SENDER_SEED }, { messageId: "msg-symlinked" });
+    const wrapperText = JSON.stringify({
+      from: SENDER,
+      to: OWNER,
+      body: JSON.stringify(env),
+      sentAt: new Date(clock).toISOString(),
+      timestamp: new Date(clock).toISOString(),
+      reverifyUnavailableAt: new Date(clock).toISOString(),
+    });
+    const target = join(root, "symlink-target.json");
+    writeFileSync(target, wrapperText, "utf-8");
+    const inbox = getInbox(OWNER);
+    const link = join(inbox.fresh, "symlinked.json");
+    symlinkSync(target, link);
+    return { inbox, link, target, wrapperText };
+  }
+
+  function expectRefused(planted: ReturnType<typeof plantSymlink>): void {
+    expect(readdirSync(planted.inbox.cur)).toEqual([]);
+    expect(readdirSync(planted.inbox.dlq)).toEqual([]);
+    expect(readFileSync(planted.target, "utf-8")).toBe(planted.wrapperText);
+    expect(existsSync(planted.link)).toBe(true);
+    expect(lstatSync(planted.link).isSymbolicLink()).toBe(true);
+  }
+
+  test("C2a: checkNewMail refuses a symlinked new/ record and leaves it in place", async () => {
+    const planted = plantSymlink();
+    expect(await mailClient().checkNewMail()).toEqual([]);
+    expectRefused(planted);
+  });
+
+  test("C2b: deliverNext refuses a symlinked new/ record and leaves it in place", async () => {
+    const planted = plantSymlink();
+    expect(await mailClient().deliverNext()).not.toMatchObject({ status: "delivered" });
+    expectRefused(planted);
   });
 });
