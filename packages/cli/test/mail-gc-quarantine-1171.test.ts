@@ -296,7 +296,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(2);
   });
 
-  test("T5b: the checkout stamp is the write-time clock in both branches", async () => {
+  test("T5b: the checkout timestamp is sampled in the locked update after verification", async () => {
     const sentA = sendMessage(OWNER, signedBody("presented first"), SENDER);
     const sentB = sendMessage(OWNER, signedBody("presented second"), SENDER);
     expect((await checkMessages(OWNER)).length).toBe(2);
@@ -562,7 +562,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(readFileSync(sidecar).equals(evidence)).toBe(true);
   });
 
-  test("T6: an incoming recovery stamp is cleared at promotion and cleanup runs on schedule", async () => {
+  test("T6: the CLI promotion clears an incoming recovery stamp and cleanup runs on schedule", async () => {
     const sent = sendMessage(OWNER, signedBody("incoming stamp"), SENDER);
     const fresh = getInbox(OWNER).fresh;
     const [freshFile] = recordFiles(fresh);
@@ -632,7 +632,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     for (const path of [waitPath, ackPath, nackPath]) {
       expect(readRecord(path).reverifyUnavailableAt).toEqual(expect.any(String));
     }
-    // Standalone cleanup before any recovery keeps every stamped record.
+    // Standalone cleanup before any recovery keeps them.
     expect(gcMessages(OWNER)).toBe(0);
     for (const path of [waitPath, ackPath, nackPath]) expect(existsSync(path)).toBe(true);
 

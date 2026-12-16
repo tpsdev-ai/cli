@@ -46,9 +46,11 @@ export interface MailMessage {
    */
   redelivered?: { reason: "lease-expired"; previousCheckout: string; attempt: number };
   /**
-   * cli#1171: set while a record's recovery is outstanding. Cleanup keeps an
-   * unacknowledged, non-nacked cur/ record bearing this stamp past the hard
-   * cutoff; the checkMessages lease sweep clears it when it presents the record.
+   * cli#1171: set when a record's recovery is outstanding. Cleanup keeps an
+   * eligible, unacknowledged, non-nacked cur/ record BEARING this stamp past
+   * the hard cutoff; the checkMessages lease sweep clears it when it presents
+   * the record. Not every failed recovery sets it: a contention or a failed
+   * checkout update can leave the record without a stamp.
    */
   reverifyUnavailableAt?: string;
   retryAfter?: string;
@@ -1304,8 +1306,8 @@ function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
 }
 
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  // A replacement sidecar is published by rename, so a failed rename keeps the
-  // previous evidence (cli#1171).
+  // A replacement sidecar is published by rename, so replacing the reason of an
+  // existing quarantine keeps that record's previous evidence (cli#1171).
   const target = join(dlqDir, `${filename}.reason`);
   const scratch = join(dlqDir, `.reason-${randomUUID()}.tmp`);
   try {
@@ -1849,9 +1851,11 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       checkedOutAt: new Date().toISOString(),
       checkedOutBy: agent,
       deliveryAttempts: (msg.deliveryAttempts ?? 0) + 1,
-      // The re-delivery marker and count are OUR lease state: discard any
-      // incoming values and start both locally. Recovery state is ours too: an
-      // incoming stamp does not exempt this record from cleanup.
+      // The re-delivery marker, the count and the checkout are OUR lease
+      // state: discard any incoming values and write them here. Recovery state
+      // is ours too: an incoming stamp does not exempt this record from
+      // cleanup, and both promotion paths — this CLI's and the agent's — clear
+      // it.
       redelivered: undefined,
       redeliveryAttempts: undefined,
       reverifyUnavailableAt: undefined,
@@ -2425,14 +2429,14 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     try {
       recovered = await recoverPromoted(agent, full, verify);
     } catch {
-      // Recovery did not complete: leave the record in cur/ and retry on a
-      // later check. The stamp write below is best effort.
+      // Recovery did not complete: not presented this poll; left out of this
+      // poll's cleanup by path. The stamp write is best effort.
       markReverifyUnavailable(full, inbox.root, msg);
       unprotectedFromGc.add(full);
       continue;
     }
     if (!recovered.ok) {
-      // Quarantined, so not presented this poll.
+      // Not presented this poll; left out of this poll's cleanup by path.
       unprotectedFromGc.add(full);
       continue;
     }
@@ -2466,7 +2470,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
         messages.push(result.record);
         presented = true;
       }
-    } catch { /* the record stays in cur/ */ }
+    } catch { /* not presented this poll */ }
     if (!presented) unprotectedFromGc.add(full);
   }
 
@@ -2616,7 +2620,8 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
             } else if (hardTs < hardCutoff && !done && dir === inbox.cur) {
               // A checkout (lease) of this record is still open.
               if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
-              // Re-verification could not complete; the record waits for it.
+              // The persisted stamp: re-verification could not complete, or a
+              // startup claim kept it.
               if (!msg.nackedAt && msg.reverifyUnavailableAt) continue;
             }
             rmSync(full, { force: true });
