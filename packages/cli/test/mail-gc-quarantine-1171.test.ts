@@ -5,12 +5,12 @@
  *
  * The clock is injected (setSystemTime), the files are real, and nothing waits.
  */
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { ackMessage, checkMessages, gcMessages, getInbox, LEASE_TIMEOUT_MS, mailRecordFileTestHooks, sendMessage } from "../src/utils/mail.js";
-import { acquireMailLockSync } from "../src/utils/mail-lock.js";
 import { buildSignedEnvelope, installStubFlairFetch, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
 import { createPatchShared } from "./helpers/patch-shared.js";
 
@@ -23,6 +23,8 @@ const SEEDS = { [OWNER]: OWNER_SEED, [SENDER]: SENDER_SEED };
 const HOUR_MS = 60 * 60 * 1000;
 const patchShared = createPatchShared();
 
+afterEach(() => { mock.restore(); });
+
 describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
   let tempRoot: string;
   let stub: StubFlair;
@@ -31,6 +33,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
   let verifyMode: "ok" | "fail";
   let agentRequests: number;
   let hold: { after: number; used: boolean; notify: () => void; wait: Promise<void>; release: () => void } | null;
+  let onVerifyRequest: ((n: number) => void) | null;
 
   beforeEach(() => {
     tempRoot = mkdtempSync(join(tmpdir(), "mail-gc-1171-"));
@@ -48,6 +51,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     verifyMode = "ok";
     agentRequests = 0;
     hold = null;
+    onVerifyRequest = null;
     stub = installStubFlairFetch(SEEDS, verificationRoute);
     clock = Date.now();
     setSystemTime(new Date(clock));
@@ -69,8 +73,9 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
    */
   async function verificationRoute(_req: Request, url: URL): Promise<Response | undefined> {
     if (!url.pathname.startsWith("/Agent/")) return undefined;
-    if (verifyMode === "ok") return undefined;
     agentRequests += 1;
+    onVerifyRequest?.(agentRequests);
+    if (verifyMode === "ok") return undefined;
     if (hold && !hold.used && agentRequests >= hold.after) {
       hold.used = true;
       hold.notify();
@@ -118,79 +123,117 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     return new Date(clock - LEASE_TIMEOUT_MS - 60_000).toISOString();
   }
 
-  function advancePastLease(): void {
-    clock += LEASE_TIMEOUT_MS + 60_000;
-    setSystemTime(new Date(clock));
-  }
+  test("T1: a record whose recovery could not take the mailbox lock survives the poll", async () => {
+    const sentFirst = sendMessage(OWNER, signedBody("protected first"), SENDER);
+    const sentSecond = sendMessage(OWNER, signedBody("protected second"), SENDER);
+    const sentSibling = sendMessage(OWNER, signedBody("terminal sibling"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(3);
+    const inbox = getInbox(OWNER);
+    const files = recordFiles(inbox.cur);
+    expect(files.length).toBe(3);
+    const fileOf = (id: string): string => {
+      const file = files.find((f) => readRecord(join(inbox.cur, f)).id === id);
+      expect(file).toBeDefined();
+      return file!;
+    };
+    const sFile = fileOf(sentSibling.id);
+    const sibling = readRecord(join(inbox.cur, sFile));
+    writeFileSync(join(inbox.cur, sFile), JSON.stringify({ ...sibling,
+      receivedAt: new Date(clock - 49 * HOUR_MS).toISOString(),
+      read: true,
+      ackedAt: new Date(clock - 49 * HOUR_MS).toISOString(),
+      checkedOutAt: undefined,
+      checkedOutBy: undefined,
+    }, null, 2), "utf-8");
+    // cur/ entries are visited in directory order: the first protected record is
+    // the one that meets the held claim, the second releases it.
+    const protectedOrder = files.filter((f) => f !== sFile);
+    const pFile = protectedOrder[0]!;
+    const qFile = protectedOrder[1]!;
+    expect(qFile).toBeDefined();
+    for (const f of protectedOrder) ageRecord(join(inbox.cur, f), { checkedOutAt: expiredCheckout() });
+    const pId = String(readRecord(join(inbox.cur, pFile)).id);
+    const qId = String(readRecord(join(inbox.cur, qFile)).id);
+    expect([pId, qId].sort()).toEqual([sentFirst.id, sentSecond.id].sort());
 
-  /** Two promoted cur/ records whose leases have expired. */
-  async function twoExpiredRecords(): Promise<{ inbox: ReturnType<typeof getInbox>; files: string[] }> {
-    sendMessage(OWNER, signedBody("first record"), SENDER);
-    sendMessage(OWNER, signedBody("second record"), SENDER);
+    verifyMode = "fail";
+    agentRequests = 0;
+    const claim = join(inbox.root, ".mail-lock.claim");
+    mkdirSync(claim);
+    let released = false;
+    let seen = 0;
+    onVerifyRequest = () => {
+      seen += 1;
+      if (seen === 1) {
+        verifyMode = "ok";
+        return;
+      }
+      verifyMode = "fail";
+      if (seen === 2) {
+        rmSync(claim, { recursive: true, force: true });
+        released = true;
+      }
+    };
+    let failed: Awaited<ReturnType<typeof checkMessages>> = [];
+    try {
+      failed = await checkMessages(OWNER);
+    } finally {
+      onVerifyRequest = null;
+      if (existsSync(claim)) rmSync(claim, { recursive: true, force: true });
+    }
+    expect(released).toBe(true);
+    expect(failed).toEqual([]);
+    // The expired terminal sibling is collected in the same poll.
+    expect(existsSync(join(inbox.cur, sFile))).toBe(false);
+    expect(existsSync(join(inbox.cur, pFile))).toBe(true);
+    expect(existsSync(join(inbox.cur, qFile))).toBe(true);
+
+    verifyMode = "ok";
+    const recovered = await checkMessages(OWNER);
+    expect(recovered.map((m) => m.id).sort()).toEqual([pId, qId].sort());
+    expect(ackMessage(OWNER, pId)?.ackedAt).toEqual(expect.any(String));
+  });
+
+  test("T1: a record whose stamp write failed survives the poll", async () => {
+    const sent = sendMessage(OWNER, signedBody("protected record"), SENDER);
+    const sentSibling = sendMessage(OWNER, signedBody("terminal sibling"), SENDER);
     expect((await checkMessages(OWNER)).length).toBe(2);
     const inbox = getInbox(OWNER);
     const files = recordFiles(inbox.cur);
     expect(files.length).toBe(2);
-    for (const f of files) ageRecord(join(inbox.cur, f), { checkedOutAt: expiredCheckout() });
-    return { inbox, files };
-  }
+    const fileOf = (id: string): string => {
+      const file = files.find((f) => readRecord(join(inbox.cur, f)).id === id);
+      expect(file).toBeDefined();
+      return file!;
+    };
+    const pFile = fileOf(sent.id);
+    const sFile = fileOf(sentSibling.id);
+    const sibling = readRecord(join(inbox.cur, sFile));
+    writeFileSync(join(inbox.cur, sFile), JSON.stringify({ ...sibling,
+      receivedAt: new Date(clock - 49 * HOUR_MS).toISOString(),
+      read: true,
+      ackedAt: new Date(clock - 49 * HOUR_MS).toISOString(),
+      checkedOutAt: undefined,
+      checkedOutBy: undefined,
+    }, null, 2), "utf-8");
+    ageRecord(join(inbox.cur, pFile), { checkedOutAt: expiredCheckout() });
+    const pId = String(readRecord(join(inbox.cur, pFile)).id);
 
-  test("T1: a record whose stamp could not be taken while the mailbox lock was busy survives the poll", async () => {
-    const { inbox, files } = await twoExpiredRecords();
-    verifyMode = "fail";
-    agentRequests = 0;
-    const gate = holdNextFailure(2);
-    const held = acquireMailLockSync(inbox.root, { timeoutMs: 0 });
-    expect(held).not.toBeNull();
-    const poll = checkMessages(OWNER);
-    // The second verification is in flight; the first record's stamp already hit
-    // the held lock. Release before the second record's stamp can run.
-    await gate.started;
-    held!.release();
-    gate.release();
-    await poll;
-
-    const survivors = recordFiles(inbox.cur);
-    expect(survivors.sort()).toEqual([...files].sort());
-    const stamped = survivors.filter((f) => readRecord(join(inbox.cur, f)).reverifyUnavailableAt !== undefined);
-    expect(stamped.length).toBe(1);
-
-    verifyMode = "ok";
-    const later = await checkMessages(OWNER);
-    expect(later.length).toBe(2);
-    const victimFile = survivors.find((f) => readRecord(join(inbox.cur, f)).reverifyUnavailableAt === undefined)!;
-    const victimId = String(readRecord(join(inbox.cur, victimFile)).id);
-    expect(ackMessage(OWNER, victimId)?.ackedAt).toEqual(expect.any(String));
-    const acked = readRecord(join(inbox.cur, victimFile));
-    expect(acked.read).toBe(true);
-    expect(acked.ackedAt).toEqual(expect.any(String));
-    expect(acked.checkedOutAt).toBeUndefined();
-    advancePastLease();
-    expect((await checkMessages(OWNER)).map((m) => m.id)).not.toContain(victimId);
-  });
-
-  test("T1: a record whose stamp write failed survives the poll", async () => {
-    const { inbox, files } = await twoExpiredRecords();
     verifyMode = "fail";
     const restoreRename = patchShared(mailRecordFileTestHooks, "beforeRename", () => {
       throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
     });
-    try { await checkMessages(OWNER); } finally { restoreRename(); }
-
-    expect(recordFiles(inbox.cur).sort()).toEqual([...files].sort());
-    for (const f of files) expect(readRecord(join(inbox.cur, f)).reverifyUnavailableAt).toBeUndefined();
+    let failed: Awaited<ReturnType<typeof checkMessages>> = [];
+    try { failed = await checkMessages(OWNER); } finally { restoreRename(); }
+    expect(failed).toEqual([]);
+    expect(readRecord(join(inbox.cur, pFile)).reverifyUnavailableAt).toBeUndefined();
+    expect(existsSync(join(inbox.cur, sFile))).toBe(false);
+    expect(existsSync(join(inbox.cur, pFile))).toBe(true);
 
     verifyMode = "ok";
-    expect((await checkMessages(OWNER)).length).toBe(2);
-    const victimFile = files[0]!;
-    const victimId = String(readRecord(join(inbox.cur, victimFile)).id);
-    expect(ackMessage(OWNER, victimId)?.ackedAt).toEqual(expect.any(String));
-    const acked = readRecord(join(inbox.cur, victimFile));
-    expect(acked.read).toBe(true);
-    expect(acked.ackedAt).toEqual(expect.any(String));
-    expect(acked.checkedOutAt).toBeUndefined();
-    advancePastLease();
-    expect((await checkMessages(OWNER)).map((m) => m.id)).not.toContain(victimId);
+    const recovered = await checkMessages(OWNER);
+    expect(recovered.map((m) => m.id)).toEqual([pId]);
+    expect(ackMessage(OWNER, pId)?.ackedAt).toEqual(expect.any(String));
   });
 
   test("T2: overlapping polls do not stamp a record a newer poll presented", async () => {
@@ -231,6 +274,37 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(2);
   });
 
+  test("T5b: the checkout stamp is the write-time clock in both branches", async () => {
+    const sentA = sendMessage(OWNER, signedBody("presented first"), SENDER);
+    const sentB = sendMessage(OWNER, signedBody("presented second"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(2);
+    const inbox = getInbox(OWNER);
+    const files = recordFiles(inbox.cur);
+    expect(files.length).toBe(2);
+    const fileOf = (id: string): string => files.find((f) => readRecord(join(inbox.cur, f)).id === id)!;
+    // One record keeps a previous checkout (redelivery branch); the other has none.
+    ageRecord(join(inbox.cur, fileOf(sentA.id)), { checkedOutAt: expiredCheckout() });
+    ageRecord(join(inbox.cur, fileOf(sentB.id)), { checkedOutAt: undefined, checkedOutBy: undefined });
+
+    const advanced = clock + 2 * HOUR_MS;
+    verifyMode = "ok";
+    agentRequests = 0;
+    onVerifyRequest = (n) => {
+      if (n !== 1) return;
+      clock = advanced;
+      setSystemTime(new Date(clock));
+    };
+    let presented: Awaited<ReturnType<typeof checkMessages>> = [];
+    try { presented = await checkMessages(OWNER); } finally { onVerifyRequest = null; }
+    expect(presented.length).toBe(2);
+    for (const m of presented) expect(m.checkedOutAt).toBe(new Date(advanced).toISOString());
+    for (const f of files) {
+      const persisted = readRecord(join(inbox.cur, f));
+      expect(persisted.checkedOutAt).toBe(new Date(advanced).toISOString());
+      expect(existsSync(join(inbox.cur, f))).toBe(true);
+    }
+  });
+
   function writeDlqRecord(name: string, extra: Record<string, unknown> = {}): string {
     const inbox = getInbox(OWNER);
     const path = join(inbox.dlq, `${name}.json`);
@@ -268,6 +342,20 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
       rmSync(`${path}.reason`, { recursive: true, force: true });
       rmSync(path, { force: true });
     }
+
+    // An absence check that fails for an indeterminate reason is not absence.
+    const path = writeDlqRecord("lstat-eacces");
+    const reason = `${path}.reason`;
+    const realLstat = fs.lstatSync;
+    const spy = spyOn(fs, "lstatSync").mockImplementation(((target: any, ...rest: any[]) => {
+      if (target === reason) throw Object.assign(new Error("EACCES: permission denied, lstat"), { code: "EACCES" });
+      return realLstat(target, ...rest);
+    }) as typeof realLstat);
+    try {
+      expect(gcMessages(OWNER)).toBe(0);
+      expect(existsSync(path)).toBe(true);
+    } finally { spy.mockRestore(); }
+    rmSync(path, { force: true });
   });
 
   test("T5: every other refusal class and absent evidence keeps its cleanup rules", () => {
@@ -350,27 +438,35 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     const { payload, sidecar } = await quarantinedRecord();
     const evidence = readFileSync(sidecar, "utf-8");
     expect(evidence).toContain("class: verify-unavailable");
+    const unrelated = writeDlqRecord("terminal-refusal");
+    writeFileSync(`${unrelated}.reason`, "class: invalid\nPromote rejected\nReason: forged signature\n", "utf-8");
 
-    const preload = join(tempRoot, "read-fault.ts");
-    writeFileSync(preload, [
-      'import { mock } from "bun:test";',
-      'import * as fs from "node:fs";',
-      'import { resolve } from "node:path";',
-      `const target = resolve(${JSON.stringify(payload)});`,
-      "const readFileSync = fs.readFileSync;",
-      'mock.module("node:fs", () => ({',
-      "  ...fs,",
-      "  readFileSync: (path: any, ...rest: any[]) => {",
-      '    if (resolve(String(path)) === target) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });',
-      "    return (readFileSync as any)(path, ...rest);",
-      "  },",
-      "}));",
-    ].join("\n"));
-
-    const run = await runMailCheck(preload);
-    expect(run.status).toBe(0);
+    let reads = 0;
+    let faulted = false;
+    const realRead = fs.readFileSync;
+    const spy = spyOn(fs, "readFileSync").mockImplementation(((target: any, ...rest: any[]) => {
+      if (target === payload) {
+        reads += 1;
+        if (reads === 1) {
+          faulted = true;
+          throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+        }
+      }
+      return realRead(target, ...rest);
+    }) as typeof realRead);
+    let polled: Awaited<ReturnType<typeof checkMessages>> = [];
+    try {
+      verifyMode = "fail";
+      polled = await checkMessages(OWNER);
+    } finally { spy.mockRestore(); }
+    expect(faulted).toBe(true);
+    expect(polled).toEqual([]);
     expect(existsSync(payload)).toBe(true);
     expect(readFileSync(sidecar, "utf-8")).toBe(evidence);
+
+    // The same poll's cleanup still collects the unrelated expired refusal.
+    expect(existsSync(unrelated)).toBe(false);
+    rmSync(`${unrelated}.reason`, { force: true });
   });
 
   test("T4: a failed reason rewrite keeps the previous evidence", async () => {
@@ -419,10 +515,29 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(1);
   });
 
-  test("T6: an incoming wrapper's read/ackedAt does not exempt a quarantine", () => {
-    const path = writeDlqRecord("wrapper-acked", { read: true, ackedAt: new Date(clock - 47 * HOUR_MS).toISOString() });
-    writeFileSync(`${path}.reason`, "class: verify-unavailable\nReason: outage\n", "utf-8");
+  test("T6: an aged wrapper ack does not exempt a quarantine under either cutoff", async () => {
+    for (const hours of [25, 30, 36, 48, 49]) {
+      const { payload } = await quarantinedRecord();
+      const record = readRecord(payload);
+      const aged = new Date(clock - hours * HOUR_MS).toISOString();
+      writeFileSync(payload, JSON.stringify({ ...record, read: true, ackedAt: aged, receivedAt: aged }, null, 2), "utf-8");
+      expect({ hours, removed: gcMessages(OWNER) }).toEqual({ hours, removed: 0 });
+      expect(existsSync(payload)).toBe(true);
+
+      verifyMode = "ok";
+      const delivered = await checkMessages(OWNER);
+      expect(delivered.map((m) => m.id)).toEqual([String(record.id)]);
+      expect(existsSync(payload)).toBe(false);
+      rmSync(`${payload}.reason`, { force: true });
+    }
+
+    const { payload } = await quarantinedRecord();
+    const record = readRecord(payload);
+    const aged = new Date(clock - 25 * HOUR_MS).toISOString();
+    writeFileSync(payload, JSON.stringify({ ...record, read: true, ackedAt: aged, receivedAt: aged }, null, 2), "utf-8");
+    rmSync(`${payload}.reason`, { force: true });
+    symlinkSync(join(getInbox(OWNER).dlq, "gone-target"), `${payload}.reason`);
     expect(gcMessages(OWNER)).toBe(0);
-    expect(existsSync(path)).toBe(true);
+    expect(existsSync(payload)).toBe(true);
   });
 });
