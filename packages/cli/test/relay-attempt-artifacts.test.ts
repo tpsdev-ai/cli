@@ -76,15 +76,25 @@ function fillInbox(): void {
   for (let i = 0; i < MAX_INBOX_MESSAGES; i++) sendMessage("local", `filler-${i}`, "seeder");
 }
 
+function payloadPublish(dlq: string, seen: { sidecar?: boolean }): (path: string) => boolean {
+  return (path) => {
+    if (!path.startsWith(dlq) || !path.endsWith(".json")) return false;
+    seen.sidecar = fs.existsSync(`${path}.reason`);
+    return true;
+  };
+}
+
 test("dead-letter sidecar: publish fails and the sidecar delete fails -> incomplete-recovery refusal", () => {
   const item = body();
   fillInbox();
   const dlq = getInbox("local").dlq;
-  const rename = failOn("renameSync", (path) => path.startsWith(dlq), "injected dead-letter publish failure");
+  const seen: { sidecar?: boolean } = {};
+  const rename = failOn("renameSync", payloadPublish(dlq, seen), "injected dead-letter publish failure");
   const unlink = failOn("unlinkSync", (path) => path.endsWith(".reason"), "injected sidecar delete failure");
   let refusal = "";
   try { refusal = refusalOf(item); }
   finally { unlink.mockRestore(); rename.mockRestore(); }
+  expect(seen.sidecar).toBe(true);
   expect(refusal).toContain("relay record recovery incomplete");
   expect(refusal).toContain("retry may duplicate");
   expect(refusal).not.toContain("retry delivery");
@@ -94,10 +104,12 @@ test("dead-letter sidecar: publish fails and the sidecar delete succeeds -> no s
   const item = body();
   fillInbox();
   const dlq = getInbox("local").dlq;
-  const rename = failOn("renameSync", (path) => path.startsWith(dlq), "injected dead-letter publish failure");
+  const seen: { sidecar?: boolean } = {};
+  const rename = failOn("renameSync", payloadPublish(dlq, seen), "injected dead-letter publish failure");
   let refusal = "";
   try { refusal = refusalOf(item); }
   finally { rename.mockRestore(); }
+  expect(seen.sidecar).toBe(true);
   expect(refusal).toContain("relay dead-letter failed; retry delivery");
   expect(fs.readdirSync(dlq).filter((file) => file.endsWith(".reason"))).toEqual([]);
   expect(records()).toHaveLength(MAX_INBOX_MESSAGES);
@@ -108,10 +120,12 @@ test("dead-letter temp record: publish fails and the temp delete succeeds -> no 
   const item = body();
   fillInbox();
   const inbox = getInbox("local");
-  const rename = failOn("renameSync", (path) => path.startsWith(inbox.dlq), "injected dead-letter publish failure");
+  const seen: { sidecar?: boolean } = {};
+  const rename = failOn("renameSync", payloadPublish(inbox.dlq, seen), "injected dead-letter publish failure");
   let refusal = "";
   try { refusal = refusalOf(item); }
   finally { rename.mockRestore(); }
+  expect(seen.sidecar).toBe(true);
   expect(refusal).toContain("relay dead-letter failed; retry delivery");
   expect(fs.readdirSync(inbox.tmp).filter((file) => file.endsWith(".json"))).toEqual([]);
 });
@@ -120,12 +134,28 @@ test("dead-letter temp record: publish fails and the temp delete fails -> incomp
   const item = body();
   fillInbox();
   const inbox = getInbox("local");
-  const rename = failOn("renameSync", (path) => path.startsWith(inbox.dlq), "injected dead-letter publish failure");
+  const seen: { sidecar?: boolean } = {};
+  const rename = failOn("renameSync", payloadPublish(inbox.dlq, seen), "injected dead-letter publish failure");
   const unlink = failOn("unlinkSync", (path) => path.startsWith(inbox.tmp) && path.endsWith(".json"), "injected temp delete failure");
   let refusal = "";
   try { refusal = refusalOf(item); }
   finally { unlink.mockRestore(); rename.mockRestore(); }
+  expect(seen.sidecar).toBe(true);
   expect(refusal).toContain("relay record recovery incomplete");
   expect(refusal).toContain("retry may duplicate");
   expect(refusal).not.toContain("retry delivery");
+});
+
+test("dead-letter sidecar: the sidecar rename fails -> retryable refusal, nothing published", () => {
+  const item = body();
+  fillInbox();
+  const dlq = getInbox("local").dlq;
+  const sidecarRename = failOn("renameSync", (path) => path.startsWith(dlq) && path.endsWith(".reason"), "injected sidecar rename failure");
+  let refusal = "";
+  try { refusal = refusalOf(item); }
+  finally { sidecarRename.mockRestore(); }
+  expect(refusal).toContain("relay dead-letter failed; retry delivery");
+  expect(fs.readdirSync(dlq)).toEqual([]);
+  expect(records()).toHaveLength(MAX_INBOX_MESSAGES);
+  expect(fs.readdirSync(getInbox("local").tmp).filter((file) => file.endsWith(".json"))).toEqual([]);
 });
