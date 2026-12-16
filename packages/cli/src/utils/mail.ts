@@ -1306,8 +1306,8 @@ function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
 }
 
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  // A replacement sidecar is published by rename, so replacing the reason of an
-  // existing quarantine keeps that record's previous evidence (cli#1171).
+  // A failed replacement keeps the previous evidence; a successful one
+  // publishes the new evidence (cli#1171).
   const target = join(dlqDir, `${filename}.reason`);
   const scratch = join(dlqDir, `.reason-${randomUUID()}.tmp`);
   try {
@@ -1853,9 +1853,7 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       deliveryAttempts: (msg.deliveryAttempts ?? 0) + 1,
       // The re-delivery marker, the count and the checkout are OUR lease
       // state: discard any incoming values and write them here. Recovery state
-      // is ours too: an incoming stamp does not exempt this record from
-      // cleanup, and both promotion paths — this CLI's and the agent's — clear
-      // it.
+      // is ours too: an incoming stamp is cleared here.
       redelivered: undefined,
       redeliveryAttempts: undefined,
       reverifyUnavailableAt: undefined,

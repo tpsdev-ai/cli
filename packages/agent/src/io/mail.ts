@@ -307,12 +307,8 @@ function sameFileIdentity(a: string, b: string): boolean {
 const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "checkedOutBy"] as const;
 
 /**
- * cli#1171: the local outbox relay hands the agent a recipient record with its
- * incoming wrapper intact, so a sender-supplied `reverifyUnavailableAt`, 
- * `checkedOutAt` or `checkedOutBy` would reach cur/ and the cleanup policy now
- * trusts those fields. Clear them on the outer wrapper before the placement
- * identity is taken. The wrapper's `body` string (the signed envelope) is
- * copied unchanged. Write, fsync, rename over the source, fsync the directory.
+ * cli#1171: replaces the source with a copy that has the three fields removed;
+ * the envelope string is copied unchanged.
  */
 function clearIncomingLocalState(srcPath: string, body: string): void {
   try {
@@ -995,8 +991,8 @@ export class MailClient {
       if (consumed) {
         return { pass: false, class: "replay", reason: `replay (envelope messageId ${envelope.messageId} already consumed)` };
       }
-      // cli#1171: after the same-file and consumed comparisons (which read the
-      // original bytes) and before any placement identity is recorded.
+      // cli#1171: runs after the source, same-file and replay checks, and
+      // before placement identity is taken.
       clearIncomingLocalState(srcPath, body);
       const sourceFd = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {

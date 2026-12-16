@@ -147,8 +147,8 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
       checkedOutAt: undefined,
       checkedOutBy: undefined,
     }, null, 2), "utf-8");
-    // Both protected records wait on the same held verification read, in
-    // whatever order the directory lists them.
+    // Two separate verification requests, one per protected record: the first
+    // succeeds under contention, the second fails after the claim is released.
     const protectedFiles = files.filter((f) => f !== sFile);
     expect(protectedFiles.length).toBe(2);
     for (const f of protectedFiles) ageRecord(join(inbox.cur, f), { checkedOutAt: expiredCheckout() });
@@ -186,8 +186,8 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(existsSync(join(inbox.cur, sFile))).toBe(false);
     for (const f of protectedFiles) expect(existsSync(join(inbox.cur, f))).toBe(true);
 
-    // Exactly one of them carries the stamp: the record whose recovery could
-    // not run. The other one is the contention victim.
+    // Exactly one of them carries the stamp: the record whose verification
+    // threw. The other met contention after verifying.
     const stamped = protectedFiles.filter((f) => readRecord(join(inbox.cur, f)).reverifyUnavailableAt !== undefined);
     expect(stamped.length).toBe(1);
     const victimFile = protectedFiles.find((f) => !stamped.includes(f))!;
@@ -296,7 +296,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(2);
   });
 
-  test("T5b: the checkout timestamp is sampled in the locked update after verification", async () => {
+  test("T5b: the checkout time is sampled after verification, later than the poll's start", async () => {
     const sentA = sendMessage(OWNER, signedBody("presented first"), SENDER);
     const sentB = sendMessage(OWNER, signedBody("presented second"), SENDER);
     expect((await checkMessages(OWNER)).length).toBe(2);
@@ -412,8 +412,8 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(1);
     expect(existsSync(absent)).toBe(false);
 
-    // The same matrix under the earlier read-and-acked cutoff: a record read
-    // and acked 25 h ago is collected whatever its hard age.
+    // The same matrix under the earlier read-and-acked cutoff: both dates are
+    // 25 h old, so collection uses the later of receipt and acknowledgment.
     const early = {
       timestamp: new Date(clock - 25 * HOUR_MS).toISOString(),
       receivedAt: new Date(clock - 25 * HOUR_MS).toISOString(),
@@ -632,7 +632,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     for (const path of [waitPath, ackPath, nackPath]) {
       expect(readRecord(path).reverifyUnavailableAt).toEqual(expect.any(String));
     }
-    // Standalone cleanup before any recovery keeps them.
+    // Standalone cleanup before successful recovery keeps them.
     expect(gcMessages(OWNER)).toBe(0);
     for (const path of [waitPath, ackPath, nackPath]) expect(existsSync(path)).toBe(true);
 

@@ -1,8 +1,9 @@
 /**
- * cli#1171: the agent's promotion paths clear the local lifecycle state a
- * sender's wrapper can carry, so a record the agent placed and completed is
- * collected like any other aged record. Real local outbox relay, both real
- * MailClient APIs, standalone gcMessages.
+ * cli#1171: the agent's promotion paths remove the three local-state fields a
+ * sender's wrapper can carry, and copy the envelope string unchanged. Records
+ * placed that way are collected after the hard cutoff; a CLI-stamped control is
+ * kept. Real local outbox relay, both real MailClient APIs, standalone
+ * gcMessages.
  */
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
