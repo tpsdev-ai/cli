@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { ackMessage, checkMessages, gcMessages, getInbox, LEASE_TIMEOUT_MS, mailRecordFileTestHooks, sendMessage } from "../src/utils/mail.js";
 import { acquireMailLockSync } from "../src/utils/mail-lock.js";
 import { buildSignedEnvelope, installStubFlairFetch, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
+import { createPatchShared } from "./helpers/patch-shared.js";
 
 const TPS_BIN = resolve(import.meta.dir, "../bin/tps.ts");
 const OWNER = "agent-a";
@@ -20,6 +21,7 @@ const OWNER_SEED = Buffer.alloc(32, 0x11);
 const SENDER_SEED = Buffer.alloc(32, 0x22);
 const SEEDS = { [OWNER]: OWNER_SEED, [SENDER]: SENDER_SEED };
 const HOUR_MS = 60 * 60 * 1000;
+const patchShared = createPatchShared();
 
 describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
   let tempRoot: string;
@@ -52,7 +54,6 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
   });
 
   afterEach(() => {
-    mailRecordFileTestHooks.beforeRename = undefined;
     stub.stop();
     setSystemTime();
     for (const [name, value] of Object.entries(savedEnv)) {
@@ -171,11 +172,10 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
   test("T1: a record whose stamp write failed survives the poll", async () => {
     const { inbox, files } = await twoExpiredRecords();
     verifyMode = "fail";
-    mailRecordFileTestHooks.beforeRename = () => {
+    const restoreRename = patchShared(mailRecordFileTestHooks, "beforeRename", () => {
       throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
-    };
-    await checkMessages(OWNER);
-    mailRecordFileTestHooks.beforeRename = undefined;
+    });
+    try { await checkMessages(OWNER); } finally { restoreRename(); }
 
     expect(recordFiles(inbox.cur).sort()).toEqual([...files].sort());
     for (const f of files) expect(readRecord(join(inbox.cur, f)).reverifyUnavailableAt).toBeUndefined();
