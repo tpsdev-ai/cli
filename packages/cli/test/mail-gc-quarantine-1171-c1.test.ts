@@ -1,0 +1,161 @@
+/**
+ * cli#1171: the agent's promotion paths clear the local lifecycle state a
+ * sender's wrapper can carry, so a record the agent placed and completed is
+ * collected like any other aged record. Real local outbox relay, both real
+ * MailClient APIs, standalone gcMessages.
+ */
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as ed from "@noble/ed25519";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { MailClient } from "@tpsdev-ai/agent";
+import { checkMessages, gcMessages, getInbox } from "../src/utils/mail.js";
+import { deliverPendingMail } from "../src/utils/mail-relay.js";
+import { buildSignedEnvelope, installStubFlairFetch, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
+
+const OWNER = "agent-a";
+const SENDER = "agent-b";
+const OWNER_SEED = Buffer.alloc(32, 0x11);
+const SENDER_SEED = Buffer.alloc(32, 0x22);
+const HOUR_MS = 60 * 60 * 1000;
+
+describe("agent promotion clears incoming local state (cli#1171)", () => {
+  let root: string;
+  let mailDir: string;
+  let stub: StubFlair;
+  let savedEnv: Record<string, string | undefined>;
+  let clock: number;
+  let verifyMode: "ok" | "fail";
+
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), "mail-gc-1171-c1-"));
+    mailDir = join(root, "mail");
+    const keys = join(root, "keys");
+    writeKeyFile(keys, OWNER, OWNER_SEED);
+    savedEnv = {};
+    for (const name of ["HOME", "TPS_MAIL_DIR", "TPS_AGENT_ID", "FLAIR_URL", "FLAIR_KEY_PATH"]) {
+      savedEnv[name] = process.env[name];
+    }
+    process.env.HOME = root;
+    process.env.TPS_MAIL_DIR = mailDir;
+    process.env.TPS_AGENT_ID = OWNER;
+    process.env.FLAIR_URL = "http://flair.test";
+    process.env.FLAIR_KEY_PATH = join(keys, `${OWNER}.key`);
+    verifyMode = "ok";
+    // The CLI's verification reads go over fetch; the agent's use the client below.
+    stub = installStubFlairFetch({ [OWNER]: OWNER_SEED, [SENDER]: SENDER_SEED }, async (_req, url) => {
+      if (!url.pathname.startsWith("/Agent/")) return undefined;
+      if (verifyMode === "ok") return undefined;
+      throw new Error("verification transport failed");
+    });
+    clock = Date.now();
+    setSystemTime(new Date(clock));
+  });
+
+  afterEach(() => {
+    stub.stop();
+    setSystemTime();
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  function advance(hours: number): void {
+    clock += hours * HOUR_MS;
+    setSystemTime(new Date(clock));
+  }
+
+  /** A sender's outbox record, moved into the recipient's new/ by the real relay. */
+  function plantOutbox(name: string, extra: Record<string, unknown> = {}): string {
+    const env = buildSignedEnvelope(SENDER, OWNER, `body of ${name}`, { [SENDER]: SENDER_SEED }, { messageId: `msg-${name}` });
+    const outbox = join(mailDir, SENDER, "outbox");
+    mkdirSync(outbox, { recursive: true });
+    writeFileSync(join(outbox, `${name}.json`), JSON.stringify({
+      from: SENDER,
+      to: OWNER,
+      body: JSON.stringify(env),
+      sentAt: new Date(clock).toISOString(),
+      timestamp: new Date(clock).toISOString(),
+      ...extra,
+    }), "utf-8");
+    return env.messageId;
+  }
+
+  function mailClient(): MailClient {
+    const keys: Record<string, Buffer> = { [OWNER]: OWNER_SEED, [SENDER]: SENDER_SEED };
+    return new MailClient(mailDir, undefined, OWNER, {
+      async getAgent(name: string) {
+        const seed = keys[name];
+        return seed === undefined ? null : { publicKey: Buffer.from(ed.getPublicKey(seed)) };
+      },
+    });
+  }
+
+  function curPathOf(messageId: string): string {
+    const inbox = getInbox(OWNER);
+    for (const file of readdirSync(inbox.cur)) {
+      if (!file.endsWith(".json")) continue;
+      const path = join(inbox.cur, file);
+      const record = JSON.parse(readFileSync(path, "utf-8"));
+      // A CLI-promoted record keeps the envelope in its own field; an
+      // agent-promoted one keeps the wrapper and its body is the envelope.
+      const id = record.envelope?.messageId ?? JSON.parse(record.body).messageId;
+      if (id === messageId) return path;
+    }
+    throw new Error(`no cur/ record for ${messageId}`);
+  }
+
+  test("C1: records the agent placed and completed are collected; a CLI-stamped record is retained", async () => {
+    const stampedId = plantOutbox("stamped", { reverifyUnavailableAt: new Date(clock).toISOString() });
+    const stampedBody = JSON.parse(readFileSync(join(mailDir, SENDER, "outbox", "stamped.json"), "utf-8")).body as string;
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    const received = await mailClient().checkNewMail();
+    expect(received.map((m) => m.verifiedEnvelope?.messageId)).toEqual([stampedId]);
+    const stampedPath = curPathOf(stampedId);
+    const stampedRecord = JSON.parse(readFileSync(stampedPath, "utf-8"));
+    expect(stampedRecord.reverifyUnavailableAt).toBeUndefined();
+    // The wrapper's body string is the signed envelope, copied byte for byte.
+    expect(stampedRecord.body).toBe(stampedBody);
+
+    const checkoutId = plantOutbox("checked-out", { checkedOutAt: new Date(clock).toISOString(), checkedOutBy: SENDER });
+    const ordinaryId = plantOutbox("ordinary");
+    expect(deliverPendingMail(mailDir)).toBe(2);
+    const client = mailClient();
+    const delivered: string[] = [];
+    for (let i = 0; i < 2; i += 1) {
+      const next = await client.deliverNext();
+      expect(next.status).toBe("delivered");
+      if (next.status !== "delivered") throw new Error("not delivered");
+      delivered.push(next.delivery.message.verifiedEnvelope!.messageId);
+      expect(await client.completeDelivery(next.delivery)).toEqual({ status: "completed" });
+    }
+    expect(delivered.sort()).toEqual([checkoutId, ordinaryId].sort());
+    const checkoutPath = curPathOf(checkoutId);
+    const ordinaryPath = curPathOf(ordinaryId);
+    const checkoutRecord = JSON.parse(readFileSync(checkoutPath, "utf-8"));
+    expect(checkoutRecord.checkedOutAt).toBeUndefined();
+    expect(checkoutRecord.checkedOutBy).toBeUndefined();
+
+    // Genuine CLI stamp: promote through the CLI, then fail its recovery once.
+    const controlId = plantOutbox("control");
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    expect((await checkMessages(OWNER)).map((m) => m.body)).toEqual(["body of control"]);
+    const controlPath = curPathOf(controlId);
+    const control = JSON.parse(readFileSync(controlPath, "utf-8"));
+    delete control.checkedOutAt;
+    delete control.checkedOutBy;
+    writeFileSync(controlPath, JSON.stringify(control), "utf-8");
+    verifyMode = "fail";
+    expect(await checkMessages(OWNER)).toEqual([]);
+    verifyMode = "ok";
+    expect(JSON.parse(readFileSync(controlPath, "utf-8")).reverifyUnavailableAt).toEqual(expect.any(String));
+
+    advance(49);
+    expect(gcMessages(OWNER)).toBe(3);
+    for (const path of [stampedPath, checkoutPath, ordinaryPath]) expect(existsSync(path)).toBe(false);
+    expect(existsSync(controlPath)).toBe(true);
+  });
+});
