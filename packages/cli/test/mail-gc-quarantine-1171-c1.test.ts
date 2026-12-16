@@ -5,7 +5,8 @@
  * kept. Real local outbox relay, both real MailClient APIs, standalone
  * gcMessages.
  */
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import * as ed from "@noble/ed25519";
 import { tmpdir } from "node:os";
@@ -20,6 +21,8 @@ const SENDER = "agent-b";
 const OWNER_SEED = Buffer.alloc(32, 0x11);
 const SENDER_SEED = Buffer.alloc(32, 0x22);
 const HOUR_MS = 60 * 60 * 1000;
+
+afterEach(() => { mock.restore(); });
 
 describe("agent promotion clears incoming local state (cli#1171)", () => {
   let root: string;
@@ -169,6 +172,87 @@ describe("agent promotion clears incoming local state (cli#1171)", () => {
     expect(existsSync(batchPath)).toBe(false);
     expect(existsSync(deliveryPath)).toBe(false);
     expect(existsSync(controlPath)).toBe(true);
+  });
+
+  /** The wrapper a sender's outbox carries: all three local-state fields, a past receipt and a future checkout. */
+  function senderLocalState(): Record<string, unknown> {
+    return {
+      receivedAt: new Date(clock - 50 * HOUR_MS).toISOString(),
+      checkedOutAt: new Date(clock + 50 * HOUR_MS).toISOString(),
+      checkedOutBy: SENDER,
+      reverifyUnavailableAt: new Date(clock).toISOString(),
+    };
+  }
+
+  /** One counted EIO on lstat of `srcPath`, thrown only from the sanitizer's own call. */
+  function failSanitizerLstatOnce(srcPath: string): () => number {
+    const original = lstatSync;
+    let faults = 0;
+    spyOn(fs, "lstatSync").mockImplementation(((target: Parameters<typeof lstatSync>[0], options?: unknown) => {
+      const fromSanitizer = (new Error().stack ?? "").includes("clearIncomingLocalState");
+      if (fromSanitizer && String(target) === srcPath && faults === 0) {
+        faults += 1;
+        throw Object.assign(new Error("EIO: i/o error, lstat"), { code: "EIO", path: srcPath });
+      }
+      return original(target, options as never);
+    }) as typeof lstatSync);
+    return () => faults;
+  }
+
+  test("B1a: checkNewMail leaves a record whose sanitizer lstat failed in new/, then presents it cleared", async () => {
+    const seeded = plantOutbox("b1a", senderLocalState(), true);
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    const inbox = getInbox(OWNER);
+    const [file] = readdirSync(inbox.fresh);
+    if (file === undefined) throw new Error("no record in new/");
+    const srcPath = join(inbox.fresh, file);
+    const intact = readFileSync(srcPath, "utf-8");
+    const faults = failSanitizerLstatOnce(srcPath);
+
+    expect(await mailClient().checkNewMail()).toEqual([]);
+    expect(faults()).toBe(1);
+    expect(readdirSync(inbox.fresh)).toEqual([file]);
+    expect(readFileSync(srcPath, "utf-8")).toBe(intact);
+    expect(readdirSync(inbox.cur)).toEqual([]);
+    expect(readdirSync(inbox.dlq)).toEqual([]);
+
+    const presented = await mailClient().checkNewMail();
+    expect(presented.map((m) => m.verifiedEnvelope?.messageId)).toEqual([seeded.messageId]);
+    const placed = JSON.parse(readFileSync(curPathOf(seeded.messageId), "utf-8"));
+    expect(placed.reverifyUnavailableAt).toBeUndefined();
+    expect(placed.checkedOutAt).toBeUndefined();
+    expect(placed.checkedOutBy).toBeUndefined();
+    expect(placed.body).toBe(seeded.envelope);
+  });
+
+  test("B1b: deliverNext leaves a record whose sanitizer lstat failed in new/, then delivers it cleared", async () => {
+    const seeded = plantOutbox("b1b", senderLocalState(), true);
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    const inbox = getInbox(OWNER);
+    const [file] = readdirSync(inbox.fresh);
+    if (file === undefined) throw new Error("no record in new/");
+    const srcPath = join(inbox.fresh, file);
+    const intact = readFileSync(srcPath, "utf-8");
+    const faults = failSanitizerLstatOnce(srcPath);
+
+    const client = mailClient();
+    expect(await client.deliverNext()).not.toMatchObject({ status: "delivered" });
+    expect(faults()).toBe(1);
+    expect(readdirSync(inbox.fresh)).toEqual([file]);
+    expect(readFileSync(srcPath, "utf-8")).toBe(intact);
+    expect(readdirSync(inbox.cur)).toEqual([]);
+    expect(readdirSync(inbox.dlq)).toEqual([]);
+
+    const next = await client.deliverNext();
+    expect(next.status).toBe("delivered");
+    if (next.status !== "delivered") throw new Error("not delivered");
+    expect(next.delivery.message.verifiedEnvelope?.messageId).toBe(seeded.messageId);
+    expect(await client.completeDelivery(next.delivery)).toEqual({ status: "completed" });
+    const placed = JSON.parse(readFileSync(curPathOf(seeded.messageId), "utf-8"));
+    expect(placed.reverifyUnavailableAt).toBeUndefined();
+    expect(placed.checkedOutAt).toBeUndefined();
+    expect(placed.checkedOutBy).toBeUndefined();
+    expect(placed.body).toBe(seeded.envelope);
   });
 
   /** A symlink in new/ whose target is a valid wrapper carrying a local-state field. */

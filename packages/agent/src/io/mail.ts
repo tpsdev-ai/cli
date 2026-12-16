@@ -311,9 +311,7 @@ const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "c
  * the envelope string is copied unchanged.
  */
 function clearIncomingLocalState(srcPath: string, body: string): void {
-  try {
-    if (!lstatSync(srcPath).isFile()) return;
-  } catch { return; }
+  if (!lstatSync(srcPath).isFile()) return;
   let parsed: unknown;
   try { parsed = JSON.parse(body); } catch { return; }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
