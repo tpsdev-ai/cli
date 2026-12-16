@@ -1,9 +1,9 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signedTrustTier, type TrustLevel } from "../runtime/types.js";
-import { isValidAgentId } from "./agent-id.js";
 
 export const BRIDGE_ADAPTERS = ["openclaw", "discord", "stdio"] as const;
+const ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function resolveBridgeAgentId(adapter: string, configured?: string): string {
   return configured ?? process.env.TPS_BRIDGE_AGENT_ID ?? `${adapter}-bridge`;
@@ -11,7 +11,7 @@ export function resolveBridgeAgentId(adapter: string, configured?: string): stri
 
 export function configureBridgeIdentity(mailRoot: string, adapter: string, configured?: string): string {
   const id = resolveBridgeAgentId(adapter, configured);
-  if (!isValidAgentId(id)) throw new Error("Invalid bridge principal id");
+  if (!ID.test(id)) throw new Error("Invalid bridge principal id");
   const dir = join(mailRoot, ".bridge-principals");
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id }), { mode: 0o600 });
@@ -35,7 +35,7 @@ export function bridgePrincipalIds(mailRoot: string, configured?: string): Set<s
       throw new Error(`Invalid bridge principal configuration in ${path}: ${(error as Error).message}`);
     }
     const id = record?.id;
-    if (typeof id !== "string" || !isValidAgentId(id)) throw new Error(`Invalid bridge principal configuration in ${path}`);
+    if (typeof id !== "string" || !ID.test(id)) throw new Error(`Invalid bridge principal configuration in ${path}`);
     ids.add(id);
   }
   return ids;
