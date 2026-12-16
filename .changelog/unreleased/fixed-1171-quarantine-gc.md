@@ -1,3 +1,3 @@
-- **Undelivered mail that is waiting for signature verification is no longer
-  deleted by cleanup after 48 hours.** It is delivered once verification
-  recovers.
+- **Cleanup keeps undelivered mail waiting on verification past 48 hours.** A
+  `verify-unavailable` quarantine stays for a later verification retry; a
+  healthy verifier can still reject it.

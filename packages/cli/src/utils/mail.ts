@@ -46,10 +46,11 @@ export interface MailMessage {
    */
   redelivered?: { reason: "lease-expired"; previousCheckout: string; attempt: number };
   /**
-   * cli#1171: set by checkMessages() when the lease sweep could not
-   * RE-VERIFY an unacked cur/ record (verification unavailable). The record is
-   * waiting for verification to recover, so gcMessages() does not hard-expire
-   * it; a sweep that re-verifies and presents it clears the stamp.
+   * cli#1171: set by checkMessages() when its lease sweep could not COMPLETE
+   * recovery of an unacked cur/ record: verification was unavailable, or the
+   * recovery evidence was missing. The record waits for a later recovery, so a
+   * stamped record is not hard-expired; a sweep that recovers and presents it
+   * clears the stamp.
    */
   reverifyUnavailableAt?: string;
   retryAfter?: string;
@@ -2273,6 +2274,7 @@ export async function recoverPromoted(
     replyToId: env.replyToId,
   };
   if (options.claim !== undefined) {
+    // This claim path keeps an existing recovery stamp (cli#1171).
     const claimed = { ...presented, checkedOutBy: options.claim, checkedOutAt: new Date().toISOString() };
     const result = updateExistingRecord<MailMessage>(curPath, () => claimed, {
       mailboxRoot: expectedRoot,

@@ -1,8 +1,7 @@
 /**
  * cli#1171: automatic cleanup keeps undelivered mail that is waiting for
- * signature verification (a `verify-unavailable` quarantine) past 48 hours, and
- * keeps an unacked cur/ record while its checkout is active or its recovery did
- * not finish. Other refusal classes keep their cleanup rules.
+ * signature verification (a `verify-unavailable` quarantine) past 48 hours.
+ * Other refusal classes keep their cleanup rules.
  *
  * The clock is injected (setSystemTime), the files are real, and nothing waits.
  */
@@ -280,6 +279,22 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     const absent = writeDlqRecord("no-sidecar");
     expect(gcMessages(OWNER)).toBe(1);
     expect(existsSync(absent)).toBe(false);
+  });
+
+  test("T5: a live checkout protects a cur/ record; past its lease it is ordinary GC", async () => {
+    sendMessage(OWNER, signedBody("checked out"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(1);
+    const inbox = getInbox(OWNER);
+    const [file] = recordFiles(inbox.cur);
+    const path = join(inbox.cur, file!);
+
+    ageRecord(path, { checkedOutAt: new Date(clock).toISOString() });
+    expect(gcMessages(OWNER)).toBe(0);
+    expect(existsSync(path)).toBe(true);
+
+    ageRecord(path, { checkedOutAt: expiredCheckout() });
+    expect(gcMessages(OWNER)).toBe(1);
+    expect(existsSync(path)).toBe(false);
   });
 
   test("T5: a poll collects an unrelated expired refusal while the quarantine waits", async () => {
