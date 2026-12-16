@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isMailboxMessageFile } from "../lib/mailbox-filename.js";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -301,6 +301,45 @@ function sameFileIdentity(a: string, b: string): boolean {
   const sb = lstatOrAbsent(b);
   return sa !== null && sb !== null && sa.isFile() && sb.isFile()
     && matchesFileIdentity(sa, fileIdentity(sb, readFileSync(b)), readFileSync(a));
+}
+
+/** Local lifecycle state the agent owns; an incoming wrapper's values are not trusted. */
+const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "checkedOutBy"] as const;
+
+/**
+ * cli#1171: the local outbox relay hands the agent a recipient record with its
+ * incoming wrapper intact, so a sender-supplied `reverifyUnavailableAt`, 
+ * `checkedOutAt` or `checkedOutBy` would reach cur/ and the cleanup policy now
+ * trusts those fields. Clear them on the outer wrapper before the placement
+ * identity is taken. The wrapper's `body` string (the signed envelope) is
+ * copied unchanged. Write, fsync, rename over the source, fsync the directory.
+ */
+function clearIncomingLocalState(srcPath: string, body: string): void {
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch { return; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const wrapper = parsed as Record<string, unknown>;
+  let cleared = false;
+  for (const field of INCOMING_LOCAL_STATE_FIELDS) {
+    if (field in wrapper) { delete wrapper[field]; cleared = true; }
+  }
+  if (!cleared) return;
+  // Dot-prefixed and not `.json`: the agent scan skips dot-files and gc's
+  // cur/ listing matches `.json`.
+  const dir = dirname(srcPath);
+  const tmpPath = join(dir, `.${randomUUID()}.tmp`);
+  const fd = openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(wrapper));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(tmpPath, srcPath);
+    const dirFd = openSync(dir, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
 }
 
 /**
@@ -954,6 +993,9 @@ export class MailClient {
       if (consumed) {
         return { pass: false, class: "replay", reason: `replay (envelope messageId ${envelope.messageId} already consumed)` };
       }
+      // cli#1171: after the same-file and consumed comparisons (which read the
+      // original bytes) and before any placement identity is recorded.
+      clearIncomingLocalState(srcPath, body);
       const sourceFd = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         replay.beginPlacement(envelope.messageId, file, sourceFd);
