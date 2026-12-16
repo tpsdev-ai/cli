@@ -1,0 +1,1 @@
+- **CLI mail validation and deploy-bot share an agent ID rule.** IDs contain 1-64 ASCII letters, digits, underscores or hyphens. Hyphens cannot be first, last or consecutive. Deploy-bot reports the source of a rejected resolved ID and exits. Bridge principal files keep their existing rule.

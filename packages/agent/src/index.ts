@@ -68,6 +68,7 @@ export {
   readAgentPrivateKey, readPrivateKeyAtPath, toEd25519Seed,
 } from "./lib/agent-keys.js";
 
+export { isValidAgentId } from "./lib/agent-id.js";
 export { decodeRegistryPublicKey } from "./lib/registry-key.js";
 export { BRIDGE_ADAPTERS, resolveBridgeAgentId, configureBridgeIdentity, bridgePrincipalIds, verifiedMailTier } from "./lib/bridge-identity.js";
 

@@ -3,24 +3,42 @@ import { execSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { isMailboxMessageFile } from "@tpsdev-ai/agent";
+import { isMailboxMessageFile, isValidAgentId } from "@tpsdev-ai/agent";
 import { promote, redriveRetryable } from "../src/utils/mail.js";
 
 const HOME = homedir();
 
-function resolveAgentId(): string {
-  if (process.env.DEPLOY_BOT_AGENT) return process.env.DEPLOY_BOT_AGENT;
+function resolveAgentId(): { id: string; source: string } {
+  if (process.env.DEPLOY_BOT_AGENT) return { id: process.env.DEPLOY_BOT_AGENT, source: "DEPLOY_BOT_AGENT" };
   const agentFile = join(HOME, ".tps", "identity", "agent.json");
   if (existsSync(agentFile)) {
     try {
       const parsed = JSON.parse(readFileSync(agentFile, "utf-8"));
-      if (parsed?.id) return String(parsed.id);
+      if (parsed?.id) return { id: String(parsed.id), source: agentFile };
     } catch {}
   }
   throw new Error("Could not determine agent ID. Set DEPLOY_BOT_AGENT env var.");
 }
 
-const AGENT_ID = resolveAgentId();
+// CR and LF print as \r and \n; every other C0 or C1 control character, DEL, U+2028 and U+2029 print as \u{hex}.
+function escapeDiagnosticLine(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (ch === "\r") out += "\\r";
+    else if (ch === "\n") out += "\\n";
+    else if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2028 || code === 0x2029) {
+      out += `\\u{${code.toString(16)}}`;
+    } else out += ch;
+  }
+  return out;
+}
+
+const { id: AGENT_ID, source: AGENT_ID_SOURCE } = resolveAgentId();
+if (!isValidAgentId(AGENT_ID)) {
+  console.error(`Invalid agent id from ${escapeDiagnosticLine(AGENT_ID_SOURCE)}: ${escapeDiagnosticLine(AGENT_ID)}`);
+  process.exit(1);
+}
 const TPS_DIR = process.env.DEPLOY_BOT_TPS_DIR ?? join(HOME, "tps");
 const HOST_AGENT = process.env.DEPLOY_BOT_HOST_AGENT;
 if (!HOST_AGENT) { console.error("DEPLOY_BOT_HOST_AGENT env var is required"); process.exit(1); }
