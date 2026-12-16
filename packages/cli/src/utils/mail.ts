@@ -2371,8 +2371,8 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
 
   const messages: MailMessage[] = [];
   const nowMs = Date.now();
-  // Records this poll could not prove protected: their stamp write failed, so
-  // this poll's automatic GC must not expire them (cli#1171).
+  // Records this poll tried to recover and did not present are left out of
+  // this poll's automatic cleanup, by path (cli#1171).
   const unprotectedFromGc = new Set<string>();
 
   // 1. Promote new/ → cur/ through the single enforcement point. A promotion
@@ -2432,12 +2432,17 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
       recovered = await recoverPromoted(agent, full, verify);
     } catch {
       // Recovery did not complete: leave the record in cur/ and retry on a
-      // later check. A record whose stamp could not be written is excluded
-      // from this poll's automatic GC (cli#1171).
-      if (!markReverifyUnavailable(full, inbox.root, msg)) unprotectedFromGc.add(full);
+      // later check. The stamp write below is best effort.
+      markReverifyUnavailable(full, inbox.root, msg);
+      unprotectedFromGc.add(full);
       continue;
     }
-    if (!recovered.ok) continue; // quarantined
+    if (!recovered.ok) {
+      // Quarantined, so not presented this poll.
+      unprotectedFromGc.add(full);
+      continue;
+    }
+    let presented = false;
     try {
       const result = updateExistingRecord<MailMessage>(full, (fresh) => {
         if (fresh.read || fresh.ackedAt || fresh.nackedAt) return null;
@@ -2463,8 +2468,12 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
           reverifyUnavailableAt: undefined,
         });
       }, { mailboxRoot: inbox.root, snapshot: recovered.snapshot, nonBlocking: true });
-      if (result.status === "updated") messages.push(result.record);
-    } catch { continue; }
+      if (result.status === "updated") {
+        messages.push(result.record);
+        presented = true;
+      }
+    } catch { /* the record stays in cur/ */ }
+    if (!presented) unprotectedFromGc.add(full);
   }
 
   // When any promotion or re-drive entry throws, or the re-drive listing of
@@ -2603,20 +2612,19 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
           const prMatch = prNumber == null || msg.prNumber === prNumber || msg.body.includes(`#${prNumber}`) || msg.body.includes(`PR #${prNumber}`);
           if (!prMatch) continue;
           if ((done && ts < doneCutoff) || hardTs < hardCutoff) {
-            if (hardTs < hardCutoff) {
-              // cli#1171: a dlq/ entry that may be waiting for verification is
-              // kept regardless of its wrapper's read/ackedAt. A cur/ record
-              // with a live checkout or an unfinished recovery is kept too;
-              // other refusal classes keep their cleanup rules.
-              if (dir === inbox.dlq) {
-                const evidence = quarantineClassAt(inbox.dlq, file);
-                if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
-              } else if (!done && dir === inbox.cur) {
-                // A checkout (lease) of this record is still open.
-                if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
-                // Re-verification could not complete; the record waits for it.
-                if (!msg.nackedAt && msg.reverifyUnavailableAt) continue;
-              }
+            // cli#1171: a dlq/ entry that may be waiting for verification is
+            // kept regardless of its wrapper's read/ackedAt, under either
+            // cutoff. A cur/ record with a live checkout or an unfinished
+            // recovery is kept under the hard cutoff; other refusal classes
+            // keep their cleanup rules.
+            if (dir === inbox.dlq) {
+              const evidence = quarantineClassAt(inbox.dlq, file);
+              if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
+            } else if (hardTs < hardCutoff && !done && dir === inbox.cur) {
+              // A checkout (lease) of this record is still open.
+              if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
+              // Re-verification could not complete; the record waits for it.
+              if (!msg.nackedAt && msg.reverifyUnavailableAt) continue;
             }
             rmSync(full, { force: true });
             removed++;
