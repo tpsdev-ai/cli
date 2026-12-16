@@ -1,9 +1,10 @@
 /**
- * cli#1171: automatic cleanup keeps undelivered mail that is waiting for
- * signature verification (a `verify-unavailable` quarantine) past 48 hours.
- * Other refusal classes keep their cleanup rules.
+ * cli#1171: cleanup keeps undelivered mail waiting on signature verification
+ * (a `verify-unavailable` quarantine) past 48 hours. Other refusal classes keep
+ * their cleanup rules.
  *
- * The clock is injected (setSystemTime), the files are real, and nothing waits.
+ * The parent's clock is injected and nothing sleeps deliberately (children use
+ * their own clock and a loopback endpoint).
  */
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -113,7 +114,8 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
 
   function ageRecord(path: string, extra: Record<string, unknown> = {}): void {
     const record = readRecord(path);
-    // Age receivedAt; timestamp is bound to the signed envelope, so leave it.
+    // Age receivedAt; the timestamp binding applies to promoted records, so
+    // leave it.
     record.receivedAt = new Date(clock - 49 * HOUR_MS).toISOString();
     Object.assign(record, extra);
     writeFileSync(path, JSON.stringify(record, null, 2), "utf-8");
@@ -464,7 +466,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(existsSync(payload)).toBe(true);
     expect(readFileSync(sidecar, "utf-8")).toBe(evidence);
 
-    // The same poll's cleanup still collects the unrelated expired refusal.
+    // The same poll's cleanup collects the unrelated expired refusal.
     expect(existsSync(unrelated)).toBe(false);
     rmSync(`${unrelated}.reason`, { force: true });
   });
@@ -515,7 +517,7 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     expect(gcMessages(OWNER)).toBe(1);
   });
 
-  test("T6: an aged wrapper ack does not exempt a quarantine under either cutoff", async () => {
+  test("T6: incoming acknowledgment metadata does not bypass quarantine retention", async () => {
     for (const hours of [25, 30, 36, 48, 49]) {
       const { payload } = await quarantinedRecord();
       const record = readRecord(payload);

@@ -46,11 +46,9 @@ export interface MailMessage {
    */
   redelivered?: { reason: "lease-expired"; previousCheckout: string; attempt: number };
   /**
-   * cli#1171: set by checkMessages() when its lease sweep could not COMPLETE
-   * recovery of an unacked cur/ record: verification was unavailable, or the
-   * recovery evidence was missing. The record waits for a later recovery, so a
-   * stamped record is not hard-expired; a sweep that recovers and presents it
-   * clears the stamp.
+   * cli#1171: set while a record's recovery is outstanding. Cleanup keeps an
+   * unacknowledged, non-nacked cur/ record bearing this stamp past the hard
+   * cutoff; the checkMessages lease sweep clears it when it presents the record.
    */
   reverifyUnavailableAt?: string;
   retryAfter?: string;
@@ -1306,8 +1304,8 @@ function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
 }
 
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  // Publish a replacement atomically: a failed write keeps the previous
-  // evidence and never leaves an empty sidecar behind (cli#1171).
+  // A replacement sidecar is published by rename, so a failed rename keeps the
+  // previous evidence (cli#1171).
   const target = join(dlqDir, `${filename}.reason`);
   const scratch = join(dlqDir, `.reason-${randomUUID()}.tmp`);
   try {
@@ -1428,7 +1426,7 @@ function readReasonSidecar(dlqDir: string, filename: string): { cls: PromoteReje
  * `absent` means a confirmed missing sidecar; `unknown` means the sidecar may
  * exist but could not be read for a reason other than absence (a dangling
  * symlink, a directory in its place, a read refusal). Collection must not treat
- * unknown evidence as terminal. A readable sidecar always yields `known`, even
+ * unknown evidence as absence. A readable sidecar always yields `known`, even
  * when its text says `unreadable`.
  */
 type SidecarEvidence = { kind: "absent" } | { kind: "known"; cls: string } | { kind: "unknown" };
@@ -2274,7 +2272,6 @@ export async function recoverPromoted(
     replyToId: env.replyToId,
   };
   if (options.claim !== undefined) {
-    // This claim path keeps an existing recovery stamp (cli#1171).
     const claimed = { ...presented, checkedOutBy: options.claim, checkedOutAt: new Date().toISOString() };
     const result = updateExistingRecord<MailMessage>(curPath, () => claimed, {
       mailboxRoot: expectedRoot,
@@ -2324,11 +2321,8 @@ export async function recoverPromoted(
  * caller skips.
  */
 /**
- * cli#1171: record on a cur/ record that a re-verification attempt could not
- * complete. The write is bound to `snapshot`, the record that attempt read, and
- * the record is re-checked under the lock, so an older failed attempt never
- * stamps a record a newer poll has since presented. Returns true only when the
- * stamp is known to be on the record.
+ * cli#1171: the stamp write rechecks the record against the snapshot it was
+ * given, under the lock.
  */
 function markReverifyUnavailable(curPath: string, root: string, snapshot: MailMessage): boolean {
   try {
@@ -2612,11 +2606,10 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
           const prMatch = prNumber == null || msg.prNumber === prNumber || msg.body.includes(`#${prNumber}`) || msg.body.includes(`PR #${prNumber}`);
           if (!prMatch) continue;
           if ((done && ts < doneCutoff) || hardTs < hardCutoff) {
-            // cli#1171: a dlq/ entry that may be waiting for verification is
-            // kept regardless of its wrapper's read/ackedAt, under either
-            // cutoff. A cur/ record with a live checkout or an unfinished
-            // recovery is kept under the hard cutoff; other refusal classes
-            // keep their cleanup rules.
+            // cli#1171: a cur/ record is kept for an unacknowledged record
+            // with a live checkout, or an unacknowledged, non-nacked record
+            // with the stamp. dlq/ evidence is checked under either cutoff.
+            // Every other refusal class keeps its cleanup rules.
             if (dir === inbox.dlq) {
               const evidence = quarantineClassAt(inbox.dlq, file);
               if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
