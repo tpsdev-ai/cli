@@ -2302,17 +2302,23 @@ export async function recoverPromoted(
  * record carrying its stored envelope) call. Throws on a malformed intent; the
  * caller skips.
  */
-/** cli#1171: record on a cur/ record that a re-verification attempt could not complete. */
-function markReverifyUnavailable(curPath: string, root: string): void {
+/**
+ * cli#1171: record on a cur/ record that a re-verification attempt could not
+ * complete. The write is bound to `snapshot`, the record that attempt read, and
+ * the record is re-checked under the lock, so an older failed attempt never
+ * stamps a record a newer poll has since presented. Returns true only when the
+ * stamp is known to be on the record.
+ */
+function markReverifyUnavailable(curPath: string, root: string, snapshot: MailMessage): boolean {
   try {
-    updateExistingRecord<MailMessage>(curPath, (fresh) => {
+    const result = updateExistingRecord<MailMessage>(curPath, (fresh) => {
       if (fresh.read || fresh.ackedAt || fresh.nackedAt) return null;
       if (fresh.reverifyUnavailableAt) return null;
       return { ...fresh, reverifyUnavailableAt: new Date().toISOString() };
-    }, { mailboxRoot: root, withholdPlacement: true, nonBlocking: true });
+    }, { mailboxRoot: root, snapshot, withholdPlacement: true, nonBlocking: true });
+    return result.status === "updated";
   } catch {
-    // Best effort: the record stays and is retried; it just is not exempt
-    // from collection until a later check records the same state.
+    return false;
   }
 }
 
@@ -2343,8 +2349,10 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   }
 
   const messages: MailMessage[] = [];
-  const nowIso = new Date().toISOString();
   const nowMs = Date.now();
+  // Records this poll could not prove protected: their stamp write failed, so
+  // this poll's automatic GC must not expire them (cli#1171).
+  const unprotectedFromGc = new Set<string>();
 
   // 1. Promote new/ → cur/ through the single enforcement point. A promotion
   //    that throws is reported by file and left for a later check; the records
@@ -2402,10 +2410,10 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     try {
       recovered = await recoverPromoted(agent, full, verify);
     } catch {
-      // Flair unreachable — leave the record in cur/ and retry on a later check.
-      // Mark it as waiting on verification so the GC does not hard-expire it
-      // while it cannot be re-verified (cli#1171).
-      markReverifyUnavailable(full, inbox.root);
+      // Recovery did not complete: leave the record in cur/ and retry on a
+      // later check. A record whose stamp could not be written is excluded
+      // from this poll's automatic GC (cli#1171).
+      if (!markReverifyUnavailable(full, inbox.root, msg)) unprotectedFromGc.add(full);
       continue;
     }
     if (!recovered.ok) continue; // quarantined
@@ -2423,10 +2431,10 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
           replay.finishPlacement(fresh.envelopeId, f);
         }
         const previousCheckout = fresh.checkedOutAt;
-        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: nowIso, checkedOutBy, reverifyUnavailableAt: undefined });
+        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: new Date().toISOString(), checkedOutBy, reverifyUnavailableAt: undefined });
         const attempt = (fresh.redeliveryAttempts ?? 0) + 1;
         return Object.assign(fresh, recovered.message, {
-          checkedOutAt: nowIso,
+          checkedOutAt: new Date().toISOString(),
           checkedOutBy,
           redeliveryAttempts: attempt,
           redelivered: { reason: "lease-expired" as const, previousCheckout, attempt },
@@ -2442,7 +2450,7 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   // dlq/ fails, in a check, that check runs no automatic GC, matching GC
   // deferral on a propagated throw.
   if (!redrive.threw && !freshThrew) {
-    try { gcMessages(agent); } catch { /* never block delivery */ }
+    try { gcMessages(agent, undefined, undefined, undefined, unprotectedFromGc); } catch { /* never block delivery */ }
   }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
@@ -2552,7 +2560,7 @@ export function nackMessage(agent: string, id: string, reason: string, type: "tr
   return result.status === "updated" ? result.record : null;
 }
 
-export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h"): number {
+export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h", excludePaths?: ReadonlySet<string>): number {
   const agents = agent ? [agent] : (existsSync(getMailDir()) ? readdirSync(getMailDir()).filter((d) => existsSync(join(getMailDir(), d, "cur"))) : []);
   let removed = 0;
   const doneCutoff = Date.now() - parseDurationMs(maxAge, 24 * 60 * 60 * 1000);
@@ -2566,6 +2574,7 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
         for (const file of listMessageFiles(dir, dir === inbox.fresh)) {
           if (mailboxReplayStore(inbox.root).hasPendingFile(file)) continue;
           const full = join(dir, file);
+          if (excludePaths?.has(full)) continue;
           const msg = readMessageFile(full);
           const hardTs = Date.parse(msg.receivedAt ?? msg.timestamp);
           const ts = Math.max(hardTs, Date.parse(msg.ackedAt ?? msg.receivedAt ?? msg.timestamp));
