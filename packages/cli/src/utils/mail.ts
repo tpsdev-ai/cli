@@ -45,6 +45,13 @@ export interface MailMessage {
    * checkout (checkedOutAt) is older than LEASE_TIMEOUT_MS.
    */
   redelivered?: { reason: "lease-expired"; previousCheckout: string; attempt: number };
+  /**
+   * cli#1171: set by checkMessages() when the lease sweep could not
+   * RE-VERIFY an unacked cur/ record (verification unavailable). The record is
+   * waiting for verification to recover, so gcMessages() does not hard-expire
+   * it; a sweep that re-verifies and presents it clears the stamp.
+   */
+  reverifyUnavailableAt?: string;
   retryAfter?: string;
   prNumber?: number;
   headers?: Record<string, string>;
@@ -992,6 +999,7 @@ const MailRecordSchema = RelayPayloadSchema.extend({
   deliveryAttempts: z.number().int().nonnegative().optional(),
   redeliveryAttempts: z.number().int().nonnegative().optional(),
   redelivered: z.object({ reason: z.literal("lease-expired"), previousCheckout: z.string(), attempt: z.number().int().positive() }).optional(),
+  reverifyUnavailableAt: z.string().optional(),
   retryAfter: z.string().optional(),
   prNumber: z.number().int().positive().optional(),
   headers: z.record(z.string(), z.string()).optional(),
@@ -1401,6 +1409,23 @@ function readReasonSidecar(dlqDir: string, filename: string): { cls: PromoteReje
     return { cls, reason: raw.trim() };
   } catch {
     return null;
+  }
+}
+
+/**
+ * cli#1171: the refusal class a dlq/ record carries, as collection sees it.
+ * `undefined` means the record has no `.reason` sidecar. `UNREADABLE` means the
+ * sidecar exists or may exist but could not be read for any reason other than
+ * absence: collection must not treat unknown evidence as terminal and delete a
+ * record that may be waiting for verification.
+ */
+const UNREADABLE_SIDECAR = "unreadable";
+function quarantineClassAt(dlqDir: string, filename: string): string | typeof UNREADABLE_SIDECAR | undefined {
+  try {
+    const raw = readFileSync(join(dlqDir, `${filename}.reason`), "utf-8");
+    return raw.match(REASON_CLASS_RE)?.[1] ?? "invalid";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : UNREADABLE_SIDECAR;
   }
 }
 
@@ -2277,6 +2302,20 @@ export async function recoverPromoted(
  * record carrying its stored envelope) call. Throws on a malformed intent; the
  * caller skips.
  */
+/** cli#1171: record on a cur/ record that a re-verification attempt could not complete. */
+function markReverifyUnavailable(curPath: string, root: string): void {
+  try {
+    updateExistingRecord<MailMessage>(curPath, (fresh) => {
+      if (fresh.read || fresh.ackedAt || fresh.nackedAt) return null;
+      if (fresh.reverifyUnavailableAt) return null;
+      return { ...fresh, reverifyUnavailableAt: new Date().toISOString() };
+    }, { mailboxRoot: root, withholdPlacement: true, nonBlocking: true });
+  } catch {
+    // Best effort: the record stays and is retried; it just is not exempt
+    // from collection until a later check records the same state.
+  }
+}
+
 function withheldByPlacementPhase(replay: ReplayStore, file: string): boolean {
   const phase = replay.placementPhase(file);
   return phase !== null && phase !== "placing";
@@ -2364,6 +2403,9 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
       recovered = await recoverPromoted(agent, full, verify);
     } catch {
       // Flair unreachable — leave the record in cur/ and retry on a later check.
+      // Mark it as waiting on verification so the GC does not hard-expire it
+      // while it cannot be re-verified (cli#1171).
+      markReverifyUnavailable(full, inbox.root);
       continue;
     }
     if (!recovered.ok) continue; // quarantined
@@ -2381,13 +2423,15 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
           replay.finishPlacement(fresh.envelopeId, f);
         }
         const previousCheckout = fresh.checkedOutAt;
-        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: nowIso, checkedOutBy });
+        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: nowIso, checkedOutBy, reverifyUnavailableAt: undefined });
         const attempt = (fresh.redeliveryAttempts ?? 0) + 1;
         return Object.assign(fresh, recovered.message, {
           checkedOutAt: nowIso,
           checkedOutBy,
           redeliveryAttempts: attempt,
           redelivered: { reason: "lease-expired" as const, previousCheckout, attempt },
+          // Re-verification completed, so this record no longer waits on it.
+          reverifyUnavailableAt: undefined,
         });
       }, { mailboxRoot: inbox.root, snapshot: recovered.snapshot, nonBlocking: true });
       if (result.status === "updated") messages.push(result.record);
@@ -2529,6 +2573,23 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
           const prMatch = prNumber == null || msg.prNumber === prNumber || msg.body.includes(`#${prNumber}`) || msg.body.includes(`PR #${prNumber}`);
           if (!prMatch) continue;
           if ((done && ts < doneCutoff) || hardTs < hardCutoff) {
+            // cli#1171: an unacknowledged record waiting on verification (a
+            // verify-unavailable dlq/ entry, or a cur/ record whose sweep could
+            // not re-verify) and a cur/ record with a live checkout are not
+            // abandoned, so the HARD cutoff does not collect them. Terminal
+            // records (done mail, any other refusal class) keep today's
+            // cleanup.
+            if (hardTs < hardCutoff && !done) {
+              if (dir === inbox.dlq) {
+                const refusal = quarantineClassAt(inbox.dlq, file);
+                if (refusal === "verify-unavailable" || refusal === UNREADABLE_SIDECAR) continue;
+              } else if (dir === inbox.cur) {
+                // A checkout (lease) of this record is still open.
+                if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
+                // Re-verification could not complete; the record waits for it.
+                if (!msg.nackedAt && msg.reverifyUnavailableAt) continue;
+              }
+            }
             rmSync(full, { force: true });
             removed++;
           }

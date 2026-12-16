@@ -78,7 +78,9 @@ test("checkMessages delivers siblings around an expired relay-lock failure and d
   for (const r of await checkMessages("kern")) handedOver.push(r.body);
 
   expect(fs.existsSync(unrelated)).toBe(false);
-  expect(bodiesInCur()).toEqual(expectedFirstPoll);
+  // cli#1171: the re-driven copy is checked out and not yet acked, so this
+  // poll's cleanup keeps it; the terminal record above was still collected.
+  expect(bodiesInCur()).toEqual(["first", "second", "third"]);
   expect(fs.existsSync(middle)).toBe(false);
   expect(fs.existsSync(`${middle}.reason`)).toBe(false);
   // The seeded retryable records reached the caller once across the checks.
