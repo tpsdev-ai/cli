@@ -1851,9 +1851,11 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       checkedOutBy: agent,
       deliveryAttempts: (msg.deliveryAttempts ?? 0) + 1,
       // The re-delivery marker and count are OUR lease state: discard any
-      // incoming values and start both locally.
+      // incoming values and start both locally. Recovery state is ours too: an
+      // incoming stamp does not exempt this record from cleanup.
       redelivered: undefined,
       redeliveryAttempts: undefined,
+      reverifyUnavailableAt: undefined,
     };
 
     let pendingPlacement: boolean;
@@ -2599,17 +2601,15 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
           const prMatch = prNumber == null || msg.prNumber === prNumber || msg.body.includes(`#${prNumber}`) || msg.body.includes(`PR #${prNumber}`);
           if (!prMatch) continue;
           if ((done && ts < doneCutoff) || hardTs < hardCutoff) {
-            // cli#1171: an unacknowledged record waiting on verification (a
-            // verify-unavailable dlq/ entry, or a cur/ record whose sweep could
-            // not re-verify) and a cur/ record with a live checkout are not
-            // abandoned, so the HARD cutoff does not collect them. Terminal
-            // records (done mail, any other refusal class) keep today's
-            // cleanup.
-            if (hardTs < hardCutoff && !done) {
+            if (hardTs < hardCutoff) {
+              // cli#1171: a dlq/ entry that may be waiting for verification is
+              // kept regardless of its wrapper's read/ackedAt. A cur/ record
+              // with a live checkout or an unfinished recovery is kept too;
+              // other refusal classes keep their cleanup rules.
               if (dir === inbox.dlq) {
                 const evidence = quarantineClassAt(inbox.dlq, file);
                 if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
-              } else if (dir === inbox.cur) {
+              } else if (!done && dir === inbox.cur) {
                 // A checkout (lease) of this record is still open.
                 if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
                 // Re-verification could not complete; the record waits for it.
