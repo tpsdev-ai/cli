@@ -1305,7 +1305,17 @@ function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
 }
 
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  writeFileSync(join(dlqDir, `${filename}.reason`), reasonSidecarText(cls, reason), "utf-8");
+  // Publish a replacement atomically: a failed write keeps the previous
+  // evidence and never leaves an empty sidecar behind (cli#1171).
+  const target = join(dlqDir, `${filename}.reason`);
+  const scratch = join(dlqDir, `.reason-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(scratch, reasonSidecarText(cls, reason), "utf-8");
+    renameSync(scratch, target);
+  } catch (err) {
+    try { rmSync(scratch, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 /** True when anything, including a dangling symlink, occupies `path`. */
@@ -1414,18 +1424,20 @@ function readReasonSidecar(dlqDir: string, filename: string): { cls: PromoteReje
 
 /**
  * cli#1171: the refusal class a dlq/ record carries, as collection sees it.
- * `undefined` means the record has no `.reason` sidecar. `UNREADABLE` means the
- * sidecar exists or may exist but could not be read for any reason other than
- * absence: collection must not treat unknown evidence as terminal and delete a
- * record that may be waiting for verification.
+ * `absent` means a confirmed missing sidecar; `unknown` means the sidecar may
+ * exist but could not be read for a reason other than absence (a dangling
+ * symlink, a directory in its place, a read refusal). Collection must not treat
+ * unknown evidence as terminal. A readable sidecar always yields `known`, even
+ * when its text says `unreadable`.
  */
-const UNREADABLE_SIDECAR = "unreadable";
-function quarantineClassAt(dlqDir: string, filename: string): string | typeof UNREADABLE_SIDECAR | undefined {
+type SidecarEvidence = { kind: "absent" } | { kind: "known"; cls: string } | { kind: "unknown" };
+function quarantineClassAt(dlqDir: string, filename: string): SidecarEvidence {
+  const sidecar = join(dlqDir, `${filename}.reason`);
   try {
-    const raw = readFileSync(join(dlqDir, `${filename}.reason`), "utf-8");
-    return raw.match(REASON_CLASS_RE)?.[1] ?? "invalid";
-  } catch (err) {
-    return (err as NodeJS.ErrnoException)?.code === "ENOENT" ? undefined : UNREADABLE_SIDECAR;
+    const raw = readFileSync(sidecar, "utf-8");
+    return { kind: "known", cls: raw.match(REASON_CLASS_RE)?.[1] ?? "invalid" };
+  } catch {
+    return isConfirmedAbsent(sidecar) ? { kind: "absent" } : { kind: "unknown" };
   }
 }
 
@@ -1748,6 +1760,11 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
     msg = readMessageFile(filePath);
   } catch (err: any) {
     const reason = `json parse error: ${err?.message ?? String(err)}`;
+    // A re-drive that could not read the payload keeps its existing
+    // quarantine evidence: a transient read error is not a verdict on it.
+    if (typeof err?.code === "string" && basename(dirname(filePath)) === "dlq") {
+      return { ok: false, class: "verify-unavailable", reason };
+    }
     rejectToDlq(dirs, filename, filePath, "invalid", reason);
     return { ok: false, class: "invalid", reason };
   }
@@ -2590,8 +2607,8 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
             // cleanup.
             if (hardTs < hardCutoff && !done) {
               if (dir === inbox.dlq) {
-                const refusal = quarantineClassAt(inbox.dlq, file);
-                if (refusal === "verify-unavailable" || refusal === UNREADABLE_SIDECAR) continue;
+                const evidence = quarantineClassAt(inbox.dlq, file);
+                if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
               } else if (dir === inbox.cur) {
                 // A checkout (lease) of this record is still open.
                 if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
