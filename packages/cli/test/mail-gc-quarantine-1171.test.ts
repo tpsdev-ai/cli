@@ -11,7 +11,7 @@ import * as fs from "node:fs";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { ackMessage, checkMessages, gcMessages, getInbox, LEASE_TIMEOUT_MS, mailRecordFileTestHooks, sendMessage } from "../src/utils/mail.js";
+import { ackMessage, checkMessages, gcMessages, getInbox, LEASE_TIMEOUT_MS, mailRecordFileTestHooks, nackMessage, sendMessage } from "../src/utils/mail.js";
 import { buildSignedEnvelope, installStubFlairFetch, writeKeyFile, type StubFlair } from "./helpers/stub-flair.js";
 import { createPatchShared } from "./helpers/patch-shared.js";
 
@@ -541,5 +541,118 @@ describe("mail cleanup keeps undelivered quarantine (cli#1171)", () => {
     symlinkSync(join(getInbox(OWNER).dlq, "gone-target"), `${payload}.reason`);
     expect(gcMessages(OWNER)).toBe(0);
     expect(existsSync(payload)).toBe(true);
+  });
+
+  test("P3: a record waiting on re-verification is kept, and an ack or a non-permanent nack releases it", async () => {
+    const sentWait = sendMessage(OWNER, signedBody("waiting for verification"), SENDER);
+    const sentAck = sendMessage(OWNER, signedBody("acked while waiting"), SENDER);
+    const sentNack = sendMessage(OWNER, signedBody("nacked while waiting"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(3);
+    const inbox = getInbox(OWNER);
+    const files = recordFiles(inbox.cur);
+    expect(files.length).toBe(3);
+    const pathOf = (id: string): string => {
+      const file = files.find((f) => readRecord(join(inbox.cur, f)).id === id);
+      expect(file).toBeDefined();
+      return join(inbox.cur, file!);
+    };
+    const waitPath = pathOf(sentWait.id);
+    const ackPath = pathOf(sentAck.id);
+    const nackPath = pathOf(sentNack.id);
+    for (const path of [waitPath, ackPath, nackPath]) ageRecord(path, { checkedOutAt: expiredCheckout() });
+
+    // The poll fails verification: nothing is presented, and the stamp persists.
+    verifyMode = "fail";
+    expect(await checkMessages(OWNER)).toEqual([]);
+    for (const path of [waitPath, ackPath, nackPath]) {
+      expect(readRecord(path).reverifyUnavailableAt).toEqual(expect.any(String));
+    }
+    // Standalone cleanup before any recovery keeps every stamped record.
+    expect(gcMessages(OWNER)).toBe(0);
+    for (const path of [waitPath, ackPath, nackPath]) expect(existsSync(path)).toBe(true);
+
+    // An ack and a non-permanent nack end the wait; the untouched one stays.
+    expect(ackMessage(OWNER, sentAck.id)?.ackedAt).toEqual(expect.any(String));
+    expect(nackMessage(OWNER, sentNack.id, "sender busy", "transient")?.nackedAt).toEqual(expect.any(String));
+    expect(gcMessages(OWNER)).toBe(2);
+    expect(existsSync(ackPath)).toBe(false);
+    expect(existsSync(nackPath)).toBe(false);
+    expect(existsSync(waitPath)).toBe(true);
+
+    // Verification recovers: the record is presented and the stamp cleared.
+    verifyMode = "ok";
+    const recovered = await checkMessages(OWNER);
+    expect(recovered.map((m) => m.id)).toEqual([sentWait.id]);
+    expect(readRecord(waitPath).reverifyUnavailableAt).toBeUndefined();
+  });
+
+  test("R2: a checkout write that throws keeps the record and collects an expired sibling", async () => {
+    const sent = sendMessage(OWNER, signedBody("rename fault victim"), SENDER);
+    const sentSibling = sendMessage(OWNER, signedBody("terminal sibling"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(2);
+    const inbox = getInbox(OWNER);
+    const files = recordFiles(inbox.cur);
+    expect(files.length).toBe(2);
+    const fileOf = (id: string): string => {
+      const file = files.find((f) => readRecord(join(inbox.cur, f)).id === id);
+      expect(file).toBeDefined();
+      return file!;
+    };
+    const victimPath = join(inbox.cur, fileOf(sent.id));
+    const siblingPath = join(inbox.cur, fileOf(sentSibling.id));
+    ageRecord(victimPath, { checkedOutAt: expiredCheckout() });
+    ageRecord(siblingPath, { read: true, ackedAt: new Date(clock - 49 * HOUR_MS).toISOString(), checkedOutAt: undefined, checkedOutBy: undefined });
+    const victimBefore = readFileSync(victimPath, "utf-8");
+
+    let fired = 0;
+    const restoreRename = patchShared(mailRecordFileTestHooks, "beforeRename", () => {
+      fired += 1;
+      throw Object.assign(new Error("EIO: i/o error, rename"), { code: "EIO" });
+    });
+    let polled: Awaited<ReturnType<typeof checkMessages>> = [];
+    try { polled = await checkMessages(OWNER); } finally { restoreRename(); }
+    expect(fired).toBe(1);
+    expect(polled).toEqual([]);
+    expect(existsSync(victimPath)).toBe(true);
+    expect(readFileSync(victimPath, "utf-8")).toBe(victimBefore);
+    expect(existsSync(siblingPath)).toBe(false);
+
+    const recovered = await checkMessages(OWNER);
+    expect(recovered.map((m) => m.id)).toEqual([sent.id]);
+  });
+
+  test("R2: a checkout update that finds the record changed keeps it and collects an expired sibling", async () => {
+    const sent = sendMessage(OWNER, signedBody("changed-record victim"), SENDER);
+    const sentSibling = sendMessage(OWNER, signedBody("terminal sibling"), SENDER);
+    expect((await checkMessages(OWNER)).length).toBe(2);
+    const inbox = getInbox(OWNER);
+    const files = recordFiles(inbox.cur);
+    expect(files.length).toBe(2);
+    const fileOf = (id: string): string => {
+      const file = files.find((f) => readRecord(join(inbox.cur, f)).id === id);
+      expect(file).toBeDefined();
+      return file!;
+    };
+    const victimPath = join(inbox.cur, fileOf(sent.id));
+    const siblingPath = join(inbox.cur, fileOf(sentSibling.id));
+    ageRecord(victimPath, { checkedOutAt: expiredCheckout() });
+    ageRecord(siblingPath, { read: true, ackedAt: new Date(clock - 49 * HOUR_MS).toISOString(), checkedOutAt: undefined, checkedOutBy: undefined });
+
+    let fired = 0;
+    const restoreOpen = patchShared(mailRecordFileTestHooks, "beforeOpen", (path: string) => {
+      if (path !== victimPath) return;
+      fired += 1;
+      const record = readRecord(path);
+      writeFileSync(path, JSON.stringify({ ...record, checkedOutBy: "another-consumer" }), "utf-8");
+    });
+    let polled: Awaited<ReturnType<typeof checkMessages>> = [];
+    try { polled = await checkMessages(OWNER); } finally { restoreOpen(); }
+    expect(fired).toBe(1);
+    expect(polled).toEqual([]);
+    expect(existsSync(victimPath)).toBe(true);
+    expect(existsSync(siblingPath)).toBe(false);
+
+    const recovered = await checkMessages(OWNER);
+    expect(recovered.map((m) => m.id)).toEqual([sent.id]);
   });
 });
