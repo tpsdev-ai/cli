@@ -1,0 +1,1 @@
+- **semver 7.8.6 in the plugin and fixture lockfiles.** An exact override moves the semver copy that OpenClaw 2026.8.1 pins at 7.8.5 to 7.8.6 in the openclaw-github-review and openclaw-tps-mail plugins and the heartbeat-openclaw test fixture, which clears the moderate range-parsing advisory GHSA-rfgr-cjwv-66j6.
