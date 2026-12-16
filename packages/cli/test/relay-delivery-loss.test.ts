@@ -357,16 +357,21 @@ for (const entry of ["sync", "connect"] as const) {
         await start();
         const write = fs.writeFileSync;
         const rename = fs.renameSync;
+        const seen: { sidecar?: boolean } = {};
         const injected = fault === "publish-throws"
           ? spyOn(fs, "renameSync").mockImplementation((src, dst) => {
-            if (String(dst).startsWith(inbox.dlq)) throw new Error("simulated publish failure");
+            if (String(dst).startsWith(inbox.dlq) && String(dst).endsWith(".json")) {
+              seen.sidecar = fs.existsSync(`${String(dst)}.reason`);
+              throw new Error("simulated publish failure");
+            }
             return rename(src, dst);
           })
           : spyOn(fs, "writeFileSync").mockImplementation((path, data, opts) => {
-            if ((fault === "sidecar" && String(path).endsWith(".reason")) || (fault === "record" && String(path).startsWith(inbox.tmp))) throw new Error(`injected ${fault} write failure`);
+            if ((fault === "sidecar" && String(path).startsWith(inbox.dlq) && String(path).includes(".reason")) || (fault === "record" && String(path).startsWith(inbox.tmp))) throw new Error(`injected ${fault} write failure`);
             return write(path, data, opts);
           });
         try { await emit(); } finally { injected.mockRestore(); }
+        if (fault === "publish-throws") expect(seen.sidecar).toBe(true);
         expect(acks).toEqual([]);
         expect(drainOutbox(false).map((m) => m.id)).toEqual([body.id]);
         expect(jsonFiles(inbox.dlq)).toEqual([]);

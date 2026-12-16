@@ -1,4 +1,4 @@
-import { closeSync, constants, existsSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { isMailboxMessageFile } from "../lib/mailbox-filename.js";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -301,6 +301,43 @@ function sameFileIdentity(a: string, b: string): boolean {
   const sb = lstatOrAbsent(b);
   return sa !== null && sb !== null && sa.isFile() && sb.isFile()
     && matchesFileIdentity(sa, fileIdentity(sb, readFileSync(b)), readFileSync(a));
+}
+
+/** Local lifecycle state the agent owns; an incoming wrapper's values are not trusted. */
+const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "checkedOutBy"] as const;
+
+/**
+ * cli#1171: for a regular source whose body is a JSON object holding any of the
+ * three fields, replaces the source with a copy that has those fields removed and
+ * the envelope string unchanged; otherwise it changes nothing. An `lstat` error
+ * propagates, so promotion defers.
+ */
+function clearIncomingLocalState(srcPath: string, body: string): void {
+  if (!lstatSync(srcPath).isFile()) return;
+  let parsed: unknown;
+  try { parsed = JSON.parse(body); } catch { return; }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const wrapper = parsed as Record<string, unknown>;
+  let cleared = false;
+  for (const field of INCOMING_LOCAL_STATE_FIELDS) {
+    if (field in wrapper) { delete wrapper[field]; cleared = true; }
+  }
+  if (!cleared) return;
+  // Dot-prefixed and not `.json`: the agent scan skips dot-files in new/.
+  const dir = dirname(srcPath);
+  const tmpPath = join(dir, `.${randomUUID()}.tmp`);
+  const fd = openSync(tmpPath, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(wrapper));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(tmpPath, srcPath);
+    const dirFd = openSync(dir, "r");
+    try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
+  } finally {
+    rmSync(tmpPath, { force: true });
+  }
 }
 
 /**
@@ -954,6 +991,9 @@ export class MailClient {
       if (consumed) {
         return { pass: false, class: "replay", reason: `replay (envelope messageId ${envelope.messageId} already consumed)` };
       }
+      // cli#1171: runs after the source, same-file and replay checks, and
+      // before placement identity is taken.
+      clearIncomingLocalState(srcPath, body);
       const sourceFd = openSync(srcPath, constants.O_RDONLY | constants.O_NOFOLLOW);
       try {
         replay.beginPlacement(envelope.messageId, file, sourceFd);

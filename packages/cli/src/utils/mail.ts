@@ -45,6 +45,14 @@ export interface MailMessage {
    * checkout (checkedOutAt) is older than LEASE_TIMEOUT_MS.
    */
   redelivered?: { reason: "lease-expired"; previousCheckout: string; attempt: number };
+  /**
+   * cli#1171: set when a record's recovery is outstanding. Cleanup keeps an
+   * eligible, unacknowledged, non-nacked cur/ record BEARING this stamp past
+   * the hard cutoff; the checkMessages lease sweep clears it when it presents
+   * the record. Not every failed recovery sets it: a contention or a failed
+   * checkout update can leave the record without a stamp.
+   */
+  reverifyUnavailableAt?: string;
   retryAfter?: string;
   prNumber?: number;
   headers?: Record<string, string>;
@@ -992,6 +1000,7 @@ const MailRecordSchema = RelayPayloadSchema.extend({
   deliveryAttempts: z.number().int().nonnegative().optional(),
   redeliveryAttempts: z.number().int().nonnegative().optional(),
   redelivered: z.object({ reason: z.literal("lease-expired"), previousCheckout: z.string(), attempt: z.number().int().positive() }).optional(),
+  reverifyUnavailableAt: z.string().optional(),
   retryAfter: z.string().optional(),
   prNumber: z.number().int().positive().optional(),
   headers: z.record(z.string(), z.string()).optional(),
@@ -1297,7 +1306,17 @@ function reasonSidecarText(cls: PromoteRejectClass, reason: string): string {
 }
 
 function writeReasonSidecar(dlqDir: string, filename: string, cls: PromoteRejectClass, reason: string): void {
-  writeFileSync(join(dlqDir, `${filename}.reason`), reasonSidecarText(cls, reason), "utf-8");
+  // A failed replacement keeps the previous evidence; a successful one
+  // publishes the new evidence (cli#1171).
+  const target = join(dlqDir, `${filename}.reason`);
+  const scratch = join(dlqDir, `.reason-${randomUUID()}.tmp`);
+  try {
+    writeFileSync(scratch, reasonSidecarText(cls, reason), "utf-8");
+    renameSync(scratch, target);
+  } catch (err) {
+    try { rmSync(scratch, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
 }
 
 /** True when anything, including a dangling symlink, occupies `path`. */
@@ -1401,6 +1420,25 @@ function readReasonSidecar(dlqDir: string, filename: string): { cls: PromoteReje
     return { cls, reason: raw.trim() };
   } catch {
     return null;
+  }
+}
+
+/**
+ * cli#1171: the refusal class a dlq/ record carries, as collection sees it.
+ * `absent` means a confirmed missing sidecar; `unknown` means the sidecar may
+ * exist but could not be read for a reason other than absence (a dangling
+ * symlink, a directory in its place, a read refusal). Collection must not treat
+ * unknown evidence as absence. A readable sidecar always yields `known`, even
+ * when its text says `unreadable`.
+ */
+type SidecarEvidence = { kind: "absent" } | { kind: "known"; cls: string } | { kind: "unknown" };
+function quarantineClassAt(dlqDir: string, filename: string): SidecarEvidence {
+  const sidecar = join(dlqDir, `${filename}.reason`);
+  try {
+    const raw = readFileSync(sidecar, "utf-8");
+    return { kind: "known", cls: raw.match(REASON_CLASS_RE)?.[1] ?? "invalid" };
+  } catch {
+    return isConfirmedAbsent(sidecar) ? { kind: "absent" } : { kind: "unknown" };
   }
 }
 
@@ -1723,6 +1761,11 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
     msg = readMessageFile(filePath);
   } catch (err: any) {
     const reason = `json parse error: ${err?.message ?? String(err)}`;
+    // A re-drive that could not read the payload keeps its existing
+    // quarantine evidence: a transient read error is not a verdict on it.
+    if (typeof err?.code === "string" && basename(dirname(filePath)) === "dlq") {
+      return { ok: false, class: "verify-unavailable", reason };
+    }
     rejectToDlq(dirs, filename, filePath, "invalid", reason);
     return { ok: false, class: "invalid", reason };
   }
@@ -1808,10 +1851,12 @@ export async function promote(agent: string, filePath: string, verify: MailVerif
       checkedOutAt: new Date().toISOString(),
       checkedOutBy: agent,
       deliveryAttempts: (msg.deliveryAttempts ?? 0) + 1,
-      // The re-delivery marker and count are OUR lease state: discard any
-      // incoming values and start both locally.
+      // The re-delivery marker, the count and the checkout are OUR lease
+      // state: discard any incoming values and write them here. Recovery state
+      // is ours too: an incoming stamp is cleared here.
       redelivered: undefined,
       redeliveryAttempts: undefined,
+      reverifyUnavailableAt: undefined,
     };
 
     let pendingPlacement: boolean;
@@ -2277,6 +2322,23 @@ export async function recoverPromoted(
  * record carrying its stored envelope) call. Throws on a malformed intent; the
  * caller skips.
  */
+/**
+ * cli#1171: the stamp write rechecks the record against the snapshot it was
+ * given, under the lock.
+ */
+function markReverifyUnavailable(curPath: string, root: string, snapshot: MailMessage): boolean {
+  try {
+    const result = updateExistingRecord<MailMessage>(curPath, (fresh) => {
+      if (fresh.read || fresh.ackedAt || fresh.nackedAt) return null;
+      if (fresh.reverifyUnavailableAt) return null;
+      return { ...fresh, reverifyUnavailableAt: new Date().toISOString() };
+    }, { mailboxRoot: root, snapshot, withholdPlacement: true, nonBlocking: true });
+    return result.status === "updated";
+  } catch {
+    return false;
+  }
+}
+
 function withheldByPlacementPhase(replay: ReplayStore, file: string): boolean {
   const phase = replay.placementPhase(file);
   return phase !== null && phase !== "placing";
@@ -2304,8 +2366,10 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
   }
 
   const messages: MailMessage[] = [];
-  const nowIso = new Date().toISOString();
   const nowMs = Date.now();
+  // Records this poll tried to recover and did not present are left out of
+  // this poll's automatic cleanup, by path (cli#1171).
+  const unprotectedFromGc = new Set<string>();
 
   // 1. Promote new/ → cur/ through the single enforcement point. A promotion
   //    that throws is reported by file and left for a later check; the records
@@ -2363,10 +2427,18 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
     try {
       recovered = await recoverPromoted(agent, full, verify);
     } catch {
-      // Flair unreachable — leave the record in cur/ and retry on a later check.
+      // Recovery did not complete: not presented this poll; left out of this
+      // poll's cleanup by path. The stamp write is best effort.
+      markReverifyUnavailable(full, inbox.root, msg);
+      unprotectedFromGc.add(full);
       continue;
     }
-    if (!recovered.ok) continue; // quarantined
+    if (!recovered.ok) {
+      // Not presented this poll; left out of this poll's cleanup by path.
+      unprotectedFromGc.add(full);
+      continue;
+    }
+    let presented = false;
     try {
       const result = updateExistingRecord<MailMessage>(full, (fresh) => {
         if (fresh.read || fresh.ackedAt || fresh.nackedAt) return null;
@@ -2381,24 +2453,30 @@ export async function checkMessages(agent: string, checkedOutBy = agent, verify:
           replay.finishPlacement(fresh.envelopeId, f);
         }
         const previousCheckout = fresh.checkedOutAt;
-        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: nowIso, checkedOutBy });
+        if (!previousCheckout) return Object.assign(fresh, recovered.message, { checkedOutAt: new Date().toISOString(), checkedOutBy, reverifyUnavailableAt: undefined });
         const attempt = (fresh.redeliveryAttempts ?? 0) + 1;
         return Object.assign(fresh, recovered.message, {
-          checkedOutAt: nowIso,
+          checkedOutAt: new Date().toISOString(),
           checkedOutBy,
           redeliveryAttempts: attempt,
           redelivered: { reason: "lease-expired" as const, previousCheckout, attempt },
+          // Re-verification completed, so this record no longer waits on it.
+          reverifyUnavailableAt: undefined,
         });
       }, { mailboxRoot: inbox.root, snapshot: recovered.snapshot, nonBlocking: true });
-      if (result.status === "updated") messages.push(result.record);
-    } catch { continue; }
+      if (result.status === "updated") {
+        messages.push(result.record);
+        presented = true;
+      }
+    } catch { /* not presented this poll */ }
+    if (!presented) unprotectedFromGc.add(full);
   }
 
   // When any promotion or re-drive entry throws, or the re-drive listing of
   // dlq/ fails, in a check, that check runs no automatic GC, matching GC
   // deferral on a propagated throw.
   if (!redrive.threw && !freshThrew) {
-    try { gcMessages(agent); } catch { /* never block delivery */ }
+    try { gcMessages(agent, undefined, undefined, undefined, unprotectedFromGc); } catch { /* never block delivery */ }
   }
 
   return messages.sort((a, b) => ((a.receivedAt ?? a.timestamp) < (b.receivedAt ?? b.timestamp) ? 1 : -1));
@@ -2508,7 +2586,7 @@ export function nackMessage(agent: string, id: string, reason: string, type: "tr
   return result.status === "updated" ? result.record : null;
 }
 
-export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h"): number {
+export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, hardTtl = "48h", excludePaths?: ReadonlySet<string>): number {
   const agents = agent ? [agent] : (existsSync(getMailDir()) ? readdirSync(getMailDir()).filter((d) => existsSync(join(getMailDir(), d, "cur"))) : []);
   let removed = 0;
   const doneCutoff = Date.now() - parseDurationMs(maxAge, 24 * 60 * 60 * 1000);
@@ -2522,6 +2600,7 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
         for (const file of listMessageFiles(dir, dir === inbox.fresh)) {
           if (mailboxReplayStore(inbox.root).hasPendingFile(file)) continue;
           const full = join(dir, file);
+          if (excludePaths?.has(full)) continue;
           const msg = readMessageFile(full);
           const hardTs = Date.parse(msg.receivedAt ?? msg.timestamp);
           const ts = Math.max(hardTs, Date.parse(msg.ackedAt ?? msg.receivedAt ?? msg.timestamp));
@@ -2529,6 +2608,20 @@ export function gcMessages(agent?: string, maxAge = "24h", prNumber?: number, ha
           const prMatch = prNumber == null || msg.prNumber === prNumber || msg.body.includes(`#${prNumber}`) || msg.body.includes(`PR #${prNumber}`);
           if (!prMatch) continue;
           if ((done && ts < doneCutoff) || hardTs < hardCutoff) {
+            // cli#1171: a cur/ record is kept for an unacknowledged record
+            // with a live checkout, or an unacknowledged, non-nacked record
+            // with the stamp. dlq/ evidence is checked under either cutoff.
+            // Every other refusal class keeps its cleanup rules.
+            if (dir === inbox.dlq) {
+              const evidence = quarantineClassAt(inbox.dlq, file);
+              if (evidence.kind === "unknown" || (evidence.kind === "known" && evidence.cls === "verify-unavailable")) continue;
+            } else if (hardTs < hardCutoff && !done && dir === inbox.cur) {
+              // A checkout (lease) of this record is still open.
+              if (msg.checkedOutAt && !isLeaseExpired(msg)) continue;
+              // The persisted stamp: re-verification could not complete, or a
+              // startup claim kept it.
+              if (!msg.nackedAt && msg.reverifyUnavailableAt) continue;
+            }
             rmSync(full, { force: true });
             removed++;
           }
