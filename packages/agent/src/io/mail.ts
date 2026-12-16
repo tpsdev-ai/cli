@@ -307,8 +307,10 @@ function sameFileIdentity(a: string, b: string): boolean {
 const INCOMING_LOCAL_STATE_FIELDS = ["reverifyUnavailableAt", "checkedOutAt", "checkedOutBy"] as const;
 
 /**
- * cli#1171: replaces the source with a copy that has the three fields removed;
- * the envelope string is copied unchanged.
+ * cli#1171: for a regular source whose body is a JSON object holding any of the
+ * three fields, replaces the source with a copy that has those fields removed and
+ * the envelope string unchanged; otherwise it changes nothing. An `lstat` error
+ * propagates, so promotion defers.
  */
 function clearIncomingLocalState(srcPath: string, body: string): void {
   if (!lstatSync(srcPath).isFile()) return;
