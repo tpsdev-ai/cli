@@ -69,19 +69,20 @@ describe("agent promotion clears incoming local state (cli#1171)", () => {
   }
 
   /** A sender's outbox record, moved into the recipient's new/ by the real relay. */
-  function plantOutbox(name: string, extra: Record<string, unknown> = {}): string {
+  function plantOutbox(name: string, extra: Record<string, unknown> = {}, pretty = false): { messageId: string; envelope: string } {
     const env = buildSignedEnvelope(SENDER, OWNER, `body of ${name}`, { [SENDER]: SENDER_SEED }, { messageId: `msg-${name}` });
+    const envelope = pretty ? JSON.stringify(env, null, 2) : JSON.stringify(env);
     const outbox = join(mailDir, SENDER, "outbox");
     mkdirSync(outbox, { recursive: true });
     writeFileSync(join(outbox, `${name}.json`), JSON.stringify({
       from: SENDER,
       to: OWNER,
-      body: JSON.stringify(env),
+      body: envelope,
       sentAt: new Date(clock).toISOString(),
       timestamp: new Date(clock).toISOString(),
       ...extra,
     }), "utf-8");
-    return env.messageId;
+    return { messageId: env.messageId, envelope };
   }
 
   function mailClient(): MailClient {
@@ -108,54 +109,64 @@ describe("agent promotion clears incoming local state (cli#1171)", () => {
     throw new Error(`no cur/ record for ${messageId}`);
   }
 
-  test("C1: records the agent placed and completed are collected; a CLI-stamped record is retained", async () => {
-    const stampedId = plantOutbox("stamped", { reverifyUnavailableAt: new Date(clock).toISOString() });
-    const stampedBody = JSON.parse(readFileSync(join(mailDir, SENDER, "outbox", "stamped.json"), "utf-8")).body as string;
-    expect(deliverPendingMail(mailDir)).toBe(1);
-    const received = await mailClient().checkNewMail();
-    expect(received.map((m) => m.verifiedEnvelope?.messageId)).toEqual([stampedId]);
-    const stampedPath = curPathOf(stampedId);
-    const stampedRecord = JSON.parse(readFileSync(stampedPath, "utf-8"));
-    expect(stampedRecord.reverifyUnavailableAt).toBeUndefined();
-    // The wrapper's body string is the signed envelope, copied byte for byte.
-    expect(stampedRecord.body).toBe(stampedBody);
-
-    const checkoutId = plantOutbox("checked-out", { checkedOutAt: new Date(clock).toISOString(), checkedOutBy: SENDER });
-    const ordinaryId = plantOutbox("ordinary");
-    expect(deliverPendingMail(mailDir)).toBe(2);
-    const client = mailClient();
-    const delivered: string[] = [];
-    for (let i = 0; i < 2; i += 1) {
-      const next = await client.deliverNext();
-      expect(next.status).toBe("delivered");
-      if (next.status !== "delivered") throw new Error("not delivered");
-      delivered.push(next.delivery.message.verifiedEnvelope!.messageId);
-      expect(await client.completeDelivery(next.delivery)).toEqual({ status: "completed" });
-    }
-    expect(delivered.sort()).toEqual([checkoutId, ordinaryId].sort());
-    const checkoutPath = curPathOf(checkoutId);
-    const ordinaryPath = curPathOf(ordinaryId);
-    const checkoutRecord = JSON.parse(readFileSync(checkoutPath, "utf-8"));
-    expect(checkoutRecord.checkedOutAt).toBeUndefined();
-    expect(checkoutRecord.checkedOutBy).toBeUndefined();
-
-    // Genuine CLI stamp: promote through the CLI, then fail its recovery once.
-    const controlId = plantOutbox("control");
+  test("C1: records the agent placed are collected after the hard cutoff; a CLI-stamped control is kept", async () => {
+    // The CLI control comes first: promote it, then fail one recovery so the
+    // CLI stamps the record the standalone GC must keep.
+    const control = plantOutbox("control");
     expect(deliverPendingMail(mailDir)).toBe(1);
     expect((await checkMessages(OWNER)).map((m) => m.body)).toEqual(["body of control"]);
-    const controlPath = curPathOf(controlId);
-    const control = JSON.parse(readFileSync(controlPath, "utf-8"));
-    delete control.checkedOutAt;
-    delete control.checkedOutBy;
-    writeFileSync(controlPath, JSON.stringify(control), "utf-8");
+    // The promotion poll leased the record; wait out the lease so the next
+    // poll re-verifies it and the CLI writes its stamp.
+    advance(1);
     verifyMode = "fail";
     expect(await checkMessages(OWNER)).toEqual([]);
     verifyMode = "ok";
+    const controlPath = curPathOf(control.messageId);
     expect(JSON.parse(readFileSync(controlPath, "utf-8")).reverifyUnavailableAt).toEqual(expect.any(String));
 
+    // Each agent wrapper carries all three local-state fields. The receipt date
+    // is already past the hard cutoff on its own; the checkout is in the future,
+    // so a record whose checkout survived would still look checked out to GC.
+    const localState = {
+      receivedAt: new Date(clock - 50 * HOUR_MS).toISOString(),
+      checkedOutAt: new Date(clock + 50 * HOUR_MS).toISOString(),
+      checkedOutBy: SENDER,
+      reverifyUnavailableAt: new Date(clock).toISOString(),
+    };
+
+    // Batch path: checkNewMail().
+    const batch = plantOutbox("batch", localState, true);
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    const received = await mailClient().checkNewMail();
+    expect(received.map((m) => m.verifiedEnvelope?.messageId)).toEqual([batch.messageId]);
+
+    // Delivery path: deliverNext() + completeDelivery().
+    const delivery = plantOutbox("delivery", localState, true);
+    expect(deliverPendingMail(mailDir)).toBe(1);
+    const client = mailClient();
+    const next = await client.deliverNext();
+    expect(next.status).toBe("delivered");
+    if (next.status !== "delivered") throw new Error("not delivered");
+    expect(next.delivery.message.verifiedEnvelope!.messageId).toBe(delivery.messageId);
+    expect(await client.completeDelivery(next.delivery)).toEqual({ status: "completed" });
+
+    const batchPath = curPathOf(batch.messageId);
+    const deliveryPath = curPathOf(delivery.messageId);
+    for (const [path, envelope] of [[batchPath, batch.envelope], [deliveryPath, delivery.envelope]] as const) {
+      const record = JSON.parse(readFileSync(path, "utf-8"));
+      expect(record.reverifyUnavailableAt).toBeUndefined();
+      expect(record.checkedOutAt).toBeUndefined();
+      expect(record.checkedOutBy).toBeUndefined();
+      // The envelope string is copied unchanged, whitespace included.
+      expect(record.body).toBe(envelope);
+      expect(existsSync(path)).toBe(true);
+    }
+    expect(readdirSync(getInbox(OWNER).dlq)).toEqual([]);
+
     advance(49);
-    expect(gcMessages(OWNER)).toBe(3);
-    for (const path of [stampedPath, checkoutPath, ordinaryPath]) expect(existsSync(path)).toBe(false);
+    expect(gcMessages(OWNER)).toBe(2);
+    expect(existsSync(batchPath)).toBe(false);
+    expect(existsSync(deliveryPath)).toBe(false);
     expect(existsSync(controlPath)).toBe(true);
   });
 
