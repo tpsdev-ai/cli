@@ -363,7 +363,7 @@ for (const entry of ["sync", "connect"] as const) {
             return rename(src, dst);
           })
           : spyOn(fs, "writeFileSync").mockImplementation((path, data, opts) => {
-            if ((fault === "sidecar" && String(path).endsWith(".reason")) || (fault === "record" && String(path).startsWith(inbox.tmp))) throw new Error(`injected ${fault} write failure`);
+            if ((fault === "sidecar" && String(path).startsWith(inbox.dlq) && String(path).includes(".reason")) || (fault === "record" && String(path).startsWith(inbox.tmp))) throw new Error(`injected ${fault} write failure`);
             return write(path, data, opts);
           });
         try { await emit(); } finally { injected.mockRestore(); }
