@@ -65,17 +65,17 @@
   },
   "overrides": {
     "semver": "7.8.6",
-    "express-rate-limit": "8.7.0",
-    "jose": "6.2.12",
-    "hono": "4.13.16",
-    "@opentelemetry/semantic-conventions": "1.43.0",
-    "undici-types": "8.9.0",
-    "@babel/runtime": "7.29.7",
-    "cross-spawn": "7.1.1",
+    "express-rate-limit": "8.7.6",
+    "jose": "6.3.1",
+    "hono": "4.13.26",
+    "@opentelemetry/semantic-conventions": "1.45.0",
+    "undici-types": "8.14.1",
+    "@babel/runtime": "7.29.19",
+    "cross-spawn": "7.1.2",
     "css-what": "8.1.0",
-    "@modelcontextprotocol/sdk": "1.32.0",
-    "undici": "8.12.2",
-    "ws": "8.23.0",
-    "zod": "4.6.6"
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "undici": "8.14.1",
+    "ws": "8.23.2",
+    "zod": "4.6.7"
   }
 }
