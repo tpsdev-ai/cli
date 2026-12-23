@@ -39,7 +39,8 @@
   "overrides": {
     "ws": "8.23.0",
     "shell-quote": "~1.12.0",
-    "js-yaml": "^4.3.2"
+    "js-yaml": "^4.3.2",
+    "es-toolkit": "1.53.2"
   },
   "engines": {
     "node": "22.x || 24.x"
