@@ -34,10 +34,10 @@
   },
   "launcherDeps": {
     "js-yaml": {
-      "version": "4.3.2",
-      "url": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.3.2.tgz",
-      "sha256": "c7b241d2224cf9253ff53854aa4cee87da91bd889c4d0fa3a3ffd1041ecee5b1",
-      "integrity": "sha512-SFNOvSJ+Dgf/9An904Yx+CgSlIPCkIpao4qo51lpee25TIRejdH3rhR4EZMGoNx3/TP3O+wzWuiTFl4sqbltzA=="
+      "version": "4.3.3",
+      "url": "https://registry.npmjs.org/js-yaml/-/js-yaml-4.3.3.tgz",
+      "sha256": "a8204ded396592e771777d42bf8772892b99cb5c785bff889e7a430cf761fb3c",
+      "integrity": "sha512-Ba8qCsNXxvfnGJyExbqwstn5IFwq8XC2HkzWmJasttDy0B+wDPhZ6CfwcSpSUcgjChic8VBPQG0yumFhofT0rQ=="
     }
   },
   "images": [

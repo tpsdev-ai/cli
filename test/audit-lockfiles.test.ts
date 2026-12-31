@@ -1404,7 +1404,7 @@ describe("the real repository", () => {
     expect(calls.filter((line) => line.endsWith(" npm")).length).toBe(npmLocks.length);
 
     REGISTRY.clear();
-    REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", "<=8.23.0");
+    REGISTRY.set("ws", "GHSA-37g9-w4hg-h9qr", "<9.0.0");
     const red = await runGate(root, { path });
     expect(red.exit, red.output).toBe(1);
     expect(red.output).toContain(`    bun.lock: ws@${bunWs} GHSA-37g9-w4hg-h9qr`);
